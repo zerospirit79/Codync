@@ -562,10 +562,10 @@ fn opening_prompt(dir: &Path) -> String {
     )
 }
 
-/// The bot already working in `dir`, if any: one task never gets two.
+/// The bot already working on `dir`, if any: one task never gets two.
 fn bound_bot(hub: &Hub, dir: &Path) -> Result<Option<String>> {
     for row in hub.store.bots()? {
-        if !row.deleted && row.config.session_cwd.as_deref().is_some_and(|cwd| Path::new(cwd) == dir) {
+        if !row.deleted && row.config.pi_task.as_deref().is_some_and(|task| Path::new(task) == dir) {
             return Ok(Some(row.config.id));
         }
     }
@@ -591,6 +591,7 @@ pub fn adopt(hub: &Arc<Hub>, task_path: &str) -> Result<Value> {
         // The task folder is the bot's project, and the folder its agent's session opens in.
         "cwd": dir,
         "sessionCwd": dir,
+        "piTask": dir,
         "connectors": [],
         "skills": [],
         "offeredToNetwork": false,

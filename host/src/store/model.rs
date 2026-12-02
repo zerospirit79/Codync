@@ -87,6 +87,9 @@ pub struct BotConfig {
     /// folder it was working in. None: `cwd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_cwd: Option<String>,
+    /// The pi task folder this bot continues (`console::pi`): the console finds the bot a task already has by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_task: Option<String>,
     /// The user's folders the bot sends work to (`hub::projects`): absolute paths, no two alike, the first its
     /// default. Never a thread's or a group's.
     #[serde(default)]

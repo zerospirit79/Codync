@@ -338,6 +338,7 @@ pub(crate) mod tests {
             login_profile: None,
             cwd: cwd.into(),
             session_cwd: None,
+            pi_task: None,
             permission: Permission::Ask,
             mode: None,
             model: Some("opus".into()),

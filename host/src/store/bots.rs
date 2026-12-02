@@ -263,6 +263,7 @@ mod tests {
             login_profile: None,
             cwd: "/tmp".into(),
             session_cwd: None,
+            pi_task: None,
             permission: Permission::Ask,
             mode: None,
             model: None,
