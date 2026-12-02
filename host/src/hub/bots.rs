@@ -31,7 +31,23 @@ impl Hub {
     /// Creates `cfg` like [`Self::create_bot`], but runs `check` inside the same `emit_lock` as the save: a caller
     /// that waited on an approval card can refuse what changed meanwhile without a read-then-write gap
     /// (`chat::manage::writes`).
-    pub fn create_bot_if(self: &Arc<Self>, mut cfg: BotConfig, check: impl FnOnce() -> Result<()>) -> Result<Value> {
+    pub fn create_bot_if(self: &Arc<Self>, cfg: BotConfig, check: impl FnOnce() -> Result<()>) -> Result<Value> {
+        self.create_bot_with(cfg, None, check)
+    }
+
+    /// Creates a bot bound to an existing agent session (`session`) before it starts, so its first turn continues
+    /// that session instead of opening a new one. A session already bound to a bot opens that bot: one session never
+    /// has two.
+    pub fn create_adopted_bot(self: &Arc<Self>, cfg: BotConfig, session: &str) -> Result<Value> {
+        self.create_bot_with(cfg, Some(session), || Ok(()))
+    }
+
+    fn create_bot_with(
+        self: &Arc<Self>,
+        mut cfg: BotConfig,
+        session: Option<&str>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         cfg.id = uuid::Uuid::new_v4().to_string();
         cfg.created_at = crate::store::now_ms();
         cfg.position = self.new_bot_position()?;
@@ -50,8 +66,17 @@ impl Hub {
         {
             let _g = self.emit_lock.locked();
             self.settle_config(&mut cfg, None)?;
+            // Under the lock too: two adoptions of one session can't make two bots.
+            if let Some(session) = session
+                && let Some(existing) = self.store.bot_by_session(session)?
+            {
+                return Ok(self.bot_value(&existing.config.id).unwrap_or(Value::Null));
+            }
             check()?;
             self.store.save_bot(&cfg)?;
+            if let Some(session) = session {
+                self.store.set_session(&cfg.id, Some(session))?;
+            }
         }
         projects::changed(self, &[], &cfg.projects);
         if !cfg.reachable_by_assistants && !cfg.plain && !cfg.is_thread() {
@@ -62,7 +87,10 @@ impl Hub {
         }
         if !cfg.is_group() {
             self.spawn_bot(cfg.clone());
-            crate::market::agent_sign_in::ask_before_first_message(self, &cfg);
+            // An adopted session is already signed in: its bot doesn't ask before its first message.
+            if session.is_none() {
+                crate::market::agent_sign_in::ask_before_first_message(self, &cfg);
+            }
         }
         self.emit_bot(&cfg.id);
         crate::usage::bots_changed(self);

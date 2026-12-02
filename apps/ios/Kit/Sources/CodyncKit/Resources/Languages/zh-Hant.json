@@ -2679,5 +2679,22 @@
   "This session has no events yet.": "此工作階段還沒有事件。",
   "took": "耗時",
   "PROGRESS.md": "PROGRESS.md",
-  "no folder": "無資料夾"
+  "no folder": "無資料夾",
+  "Adopt": "接管",
+  "Adopting…": "正在接管…",
+  "Adopt an OpenCode session": "接管 OpenCode 工作階段",
+  "Continue a session this computer already has, as a bot in Codync.": "將這台電腦上已有的工作階段作為 Codync 中的機器人繼續。",
+  "Continue one of its sessions as a bot": "將其一個工作階段作為機器人繼續",
+  "Filter sessions by title or folder": "按標題或資料夾篩選工作階段",
+  "Filter sessions": "篩選工作階段",
+  "Reading OpenCode sessions…": "正在讀取 OpenCode 工作階段…",
+  "No sessions match": "沒有符合的工作階段",
+  "OpenCode has no sessions here yet, or the filter hides them.": "這台電腦上還沒有 OpenCode 工作階段，或篩選條件將其隱藏。",
+  "session": "工作階段",
+  "this folder": "此資料夾",
+  "messages": "則訊息",
+  "Take as a bot": "接管為機器人",
+  "Taking…": "正在接管…",
+  "Continue this pi task as a bot": "將此 pi 任務作為機器人繼續",
+  "Stop pi first to take the task into a bot": "請先停止 pi，再將任務接管為機器人"
 }

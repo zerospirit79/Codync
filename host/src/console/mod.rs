@@ -7,6 +7,7 @@
 
 pub mod agents;
 pub mod autostart;
+pub mod opencode;
 pub mod pi;
 pub mod processes;
 

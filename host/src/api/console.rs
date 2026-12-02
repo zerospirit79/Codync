@@ -10,11 +10,22 @@ use serde_json::{Value, json};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-pub(super) async fn call(_hub: &Arc<Hub>, _caller: &Caller, method: &str, b: Value) -> Result<ControlFlow<Value, Value>> {
+pub(super) async fn call(hub: &Arc<Hub>, _caller: &Caller, method: &str, b: Value) -> Result<ControlFlow<Value, Value>> {
     Ok(ControlFlow::Break(match method {
         "consoleAgents" => tokio::task::spawn_blocking(console::agents::list).await?,
         "consoleProcesses" => tokio::task::spawn_blocking(console::processes::list).await?,
+        "consoleOpencodeSessions" => tokio::task::spawn_blocking(console::opencode::sessions).await??,
+        "consoleAdoptSession" => {
+            let session = str_arg(&b, "session")?.to_owned();
+            let hub = hub.clone();
+            tokio::task::spawn_blocking(move || console::opencode::adopt(&hub, &session)).await??
+        }
         "consolePiWatch" => tokio::task::spawn_blocking(console::pi::watch).await?,
+        "consolePiAdopt" => {
+            let task = str_arg(&b, "task")?.to_owned();
+            let hub = hub.clone();
+            tokio::task::spawn_blocking(move || console::pi::adopt(&hub, &task)).await??
+        }
         "consolePiLog" => {
             let task = str_arg(&b, "task")?.to_owned();
             let session = b["session"].as_str().map(str::to_owned);

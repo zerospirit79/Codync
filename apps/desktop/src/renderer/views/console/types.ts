@@ -53,6 +53,26 @@ export interface ConsoleProcesses {
   error?: string
 }
 
+/** A session OpenCode saved on this computer, for `consoleOpencodeSessions`. */
+export interface ConsoleOpencodeSession {
+  id: string
+  title: string
+  cwd: string
+  /** Milliseconds since the epoch, as OpenCode stores it. */
+  updatedAt: number
+  messages: number
+}
+
+export interface ConsoleOpencodeSessions {
+  sessions: ConsoleOpencodeSession[]
+}
+
+/** What `consoleAdoptSession` made: the bot continuing that session, or the one already bound to it. */
+export interface ConsoleAdoptedSession {
+  botId: string
+  existing: boolean
+}
+
 export interface PiLast {
   n?: number
   kind: string
@@ -120,6 +140,12 @@ export interface PiTask {
 export interface PiWatch {
   roots: string[]
   tasks: PiTask[]
+}
+
+/** What `consolePiAdopt` made: the bot continuing that task, or the one already bound to it. */
+export interface ConsolePiAdopted {
+  botId: string
+  existing: boolean
 }
 
 export interface PiEvent {

@@ -21,6 +21,11 @@ pub(crate) fn validate(cfg: &BotConfig) -> Result<()> {
     if !cfg.cwd.is_empty() && !std::path::Path::new(&cfg.cwd).is_dir() {
         bail!("workspace folder does not exist: {}", cfg.cwd);
     }
+    if let Some(folder) = cfg.session_cwd.as_deref()
+        && !crate::agent::workspace::is_existing_folder(folder)
+    {
+        bail!("the session's folder does not exist: {folder}");
+    }
     if cfg.command.as_deref().map(str::trim).unwrap_or_default().is_empty()
         && !codync_agent::backends::is_known(&cfg.backend)
     {

@@ -5,11 +5,15 @@
 //! `phase*.md`, `.pi_runs`, `*.out` and `~/.pi/agent/sessions`. Nothing here starts a model by
 //! itself. A phase runs only when someone presses a button.
 
-use anyhow::{Context, Result, bail};
+use crate::agent::bot::Cmd;
+use crate::hub::Hub;
+use crate::store::BotConfig;
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 /// The folders pi-watch watches by default.
@@ -543,6 +547,62 @@ fn safe_child(dir: &Path, name: &str) -> Result<PathBuf> {
         bail!("Only files inside the task can be used.");
     }
     Ok(canonical)
+}
+
+/// The prompt a pi task's bot starts with: read what pi left, say where the task stands, and go on from there.
+fn opening_prompt(dir: &Path) -> String {
+    format!(
+        "Ты продолжаешь задачу pi в каталоге {dir}.\n\
+         1. Прочитай PROGRESS.md целиком: этапы, что уже сделано и что дальше.\n\
+         2. Посмотри файлы фаз phase*.md и самый свежий *.out: в нём последний PI-EXIT и хвост вывода.\n\
+         3. Коротко перескажи состояние: какие фазы приняты, на чём остановились, что осталось.\n\
+         4. Продолжи работу с этого места по PROGRESS.md. Не начинай заново и не переделывай уже принятые фазы. \
+         Команды и правки выполняй в этом каталоге. Остановись и спроси, только если без ответа пользователя дальше нельзя.",
+        dir = dir.display()
+    )
+}
+
+/// The bot already working in `dir`, if any: one task never gets two.
+fn bound_bot(hub: &Hub, dir: &Path) -> Result<Option<String>> {
+    for row in hub.store.bots()? {
+        if !row.deleted && row.config.session_cwd.as_deref().is_some_and(|cwd| Path::new(cwd) == dir) {
+            return Ok(Some(row.config.id));
+        }
+    }
+    Ok(None)
+}
+
+/// `consolePiAdopt`: takes a pi task into a bot whose agent works in the task's folder, and starts it with the
+/// task's own PROGRESS.md. pi is the backend when this computer can run it; OpenCode reads the same files otherwise.
+pub fn adopt(hub: &Arc<Hub>, task_path: &str) -> Result<Value> {
+    let dir = checked_task(task_path)?;
+    if let Some(bot) = bound_bot(hub, &dir)? {
+        return Ok(json!({ "botId": bot, "existing": true }));
+    }
+    let found = task(&dir).ok_or_else(|| anyhow!("this folder isn't a pi task: no PROGRESS.md, phase files or pi sessions"))?;
+    let name = found["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("task");
+    let pi = codync_agent::backends::list().iter().any(|agent| agent["id"] == "pi" && agent["available"] == true);
+    let backend = if pi { "pi" } else { "opencode" };
+    let cfg: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": format!("pi · {name}"),
+        "description": "Continues a pi task from its PROGRESS.md in its own folder.",
+        "backend": backend,
+        // The task folder is the bot's project, and the folder its agent's session opens in.
+        "cwd": dir,
+        "sessionCwd": dir,
+        "connectors": [],
+        "skills": [],
+        "offeredToNetwork": false,
+        "reachableByAssistants": false,
+    }))
+    .context("a pi task's bot")?;
+    let bot = hub.create_bot(cfg)?;
+    let bot_id = bot["id"].as_str().ok_or_else(|| anyhow!("the new bot has no id"))?.to_owned();
+    if let Err(error) = hub.send_cmd(&bot_id, Cmd::Prompt { text: opening_prompt(&dir), call: None }) {
+        tracing::warn!(bot = %bot_id, error = format!("{error:#}"), "couldn't start the pi task's bot");
+    }
+    Ok(json!({ "botId": bot_id, "existing": false }))
 }
 
 #[cfg(test)]

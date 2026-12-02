@@ -747,7 +747,11 @@ function ChatSplitView() {
         {screenStore ? <ScreenViewer key={screenStore.computer.id} store={screenStore} watching={app.screenWatching} /> : null}
       </Sheet>
       <Sheet open={consoleOpen} onClose={() => setConsoleOpen(false)} width={Math.min(1080, windowSize.width - 60)} height={sheetHeight}>
-        <AgentConsoleView />
+        <AgentConsoleView onOpenBot={(botId) => {
+          if (!app.local) return
+          setConsoleOpen(false)
+          openBot({ computerId: app.local.computer.id, botId })
+        }} />
       </Sheet>
       <Dialog
         open={confirmDelete !== null}

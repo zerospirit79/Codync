@@ -73,8 +73,13 @@ const LOCAL_ONLY: &[&str] = &[
     // The agent console reads this computer's processes and starts terminals on it.
     "consoleAgents",
     "consoleProcesses",
+    // Reads OpenCode's own session database, and makes a bot from a session on this computer.
+    "consoleOpencodeSessions",
+    "consoleAdoptSession",
     "consolePiWatch",
     "consolePiLog",
+    // Takes a pi task's folder into a bot on this computer, and starts it on the task's PROGRESS.md.
+    "consolePiAdopt",
     "consolePiAction",
     "consoleOpenTerminal",
     "consoleStartAgent",

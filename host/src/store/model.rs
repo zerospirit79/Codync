@@ -83,6 +83,10 @@ pub struct BotConfig {
     /// in (a project, a worktree of one, or its bot's own folder).
     #[serde(default)]
     pub cwd: String,
+    /// The folder the agent's sessions open in, when it isn't the bot's own folder: an adopted session keeps the
+    /// folder it was working in. None: `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
     /// The user's folders the bot sends work to (`hub::projects`): absolute paths, no two alike, the first its
     /// default. Never a thread's or a group's.
     #[serde(default)]

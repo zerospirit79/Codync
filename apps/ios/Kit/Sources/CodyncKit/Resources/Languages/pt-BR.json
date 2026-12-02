@@ -2679,5 +2679,22 @@
   "This session has no events yet.": "Esta sessão ainda não tem eventos.",
   "took": "durou",
   "PROGRESS.md": "PROGRESS.md",
-  "no folder": "sem pasta"
+  "no folder": "sem pasta",
+  "Adopt": "Adotar",
+  "Adopting…": "Adotando…",
+  "Adopt an OpenCode session": "Adotar uma sessão do OpenCode",
+  "Continue a session this computer already has, as a bot in Codync.": "Continue como um bot no Codync uma sessão que já existe neste computador.",
+  "Continue one of its sessions as a bot": "Continuar uma das sessões como um bot",
+  "Filter sessions by title or folder": "Filtrar sessões por título ou pasta",
+  "Filter sessions": "Filtrar sessões",
+  "Reading OpenCode sessions…": "Lendo sessões do OpenCode…",
+  "No sessions match": "Nenhuma sessão corresponde",
+  "OpenCode has no sessions here yet, or the filter hides them.": "O OpenCode ainda não tem sessões aqui, ou o filtro as oculta.",
+  "session": "sessão",
+  "this folder": "esta pasta",
+  "messages": "mensagens",
+  "Take as a bot": "Tomar como bot",
+  "Taking…": "Tomando…",
+  "Continue this pi task as a bot": "Continuar esta tarefa do pi como bot",
+  "Stop pi first to take the task into a bot": "Pare o pi primeiro para tomar a tarefa como bot"
 }

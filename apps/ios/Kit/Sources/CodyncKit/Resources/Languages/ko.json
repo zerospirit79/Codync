@@ -2679,5 +2679,22 @@
   "This session has no events yet.": "이 세션에는 아직 이벤트가 없습니다.",
   "took": "소요",
   "PROGRESS.md": "PROGRESS.md",
-  "no folder": "폴더 없음"
+  "no folder": "폴더 없음",
+  "Adopt": "이어받기",
+  "Adopting…": "이어받는 중…",
+  "Adopt an OpenCode session": "OpenCode 세션 이어받기",
+  "Continue a session this computer already has, as a bot in Codync.": "이 컴퓨터에 이미 있는 세션을 Codync의 봇으로 계속합니다.",
+  "Continue one of its sessions as a bot": "세션 중 하나를 봇으로 계속하기",
+  "Filter sessions by title or folder": "제목이나 폴더로 세션 필터링",
+  "Filter sessions": "세션 필터링",
+  "Reading OpenCode sessions…": "OpenCode 세션을 읽는 중…",
+  "No sessions match": "일치하는 세션이 없습니다",
+  "OpenCode has no sessions here yet, or the filter hides them.": "이 컴퓨터에 아직 OpenCode 세션이 없거나 필터가 숨기고 있습니다.",
+  "session": "세션",
+  "this folder": "이 폴더",
+  "messages": "개 메시지",
+  "Take as a bot": "봇으로 이어받기",
+  "Taking…": "이어받는 중…",
+  "Continue this pi task as a bot": "이 pi 작업을 봇으로 계속하기",
+  "Stop pi first to take the task into a bot": "먼저 pi를 중지한 후 작업을 봇으로 이어받으세요"
 }

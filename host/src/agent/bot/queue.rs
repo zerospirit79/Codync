@@ -102,6 +102,7 @@ impl Actor {
                 // for it: the user just confirmed it.
                 let _ = self.dreamer.send(memory::DreamEvent::Flush);
             }
+            Cmd::Warm => self.warm_session().await,
             Cmd::SwitchBack => self.switch_back().await,
             Cmd::Dream(turn) => {
                 let _ = self.dreamer.send(memory::DreamEvent::Turn(turn));

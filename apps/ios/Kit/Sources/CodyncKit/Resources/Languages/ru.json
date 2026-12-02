@@ -2679,5 +2679,22 @@
   "This session has no events yet.": "В этой сессии пока нет событий.",
   "took": "заняла",
   "PROGRESS.md": "PROGRESS.md",
-  "no folder": "нет папки"
+  "no folder": "нет папки",
+  "Adopt": "Подхватить",
+  "Adopting…": "Подхватываем…",
+  "Adopt an OpenCode session": "Подхватить сессию OpenCode",
+  "Continue a session this computer already has, as a bot in Codync.": "Продолжить сессию, которая уже есть на этом компьютере, как бота в Codync.",
+  "Continue one of its sessions as a bot": "Продолжить одну из его сессий как бота",
+  "Filter sessions by title or folder": "Фильтр сессий по заголовку или папке",
+  "Filter sessions": "Фильтр сессий",
+  "Reading OpenCode sessions…": "Читаем сессии OpenCode…",
+  "No sessions match": "Сессии не найдены",
+  "OpenCode has no sessions here yet, or the filter hides them.": "На этом компьютере пока нет сессий OpenCode или их скрывает фильтр.",
+  "session": "сессия",
+  "this folder": "эта папка",
+  "messages": "сообщений",
+  "Take as a bot": "Взять в бота",
+  "Taking…": "Берём в бота…",
+  "Continue this pi task as a bot": "Продолжить эту задачу pi как бота",
+  "Stop pi first to take the task into a bot": "Сначала остановите pi, чтобы взять задачу в бота"
 }

@@ -2679,5 +2679,22 @@
   "This session has no events yet.": "このセッションにはまだイベントがありません。",
   "took": "所要",
   "PROGRESS.md": "PROGRESS.md",
-  "no folder": "フォルダーなし"
+  "no folder": "フォルダーなし",
+  "Adopt": "引き継ぐ",
+  "Adopting…": "引き継いでいます…",
+  "Adopt an OpenCode session": "OpenCode セッションを引き継ぐ",
+  "Continue a session this computer already has, as a bot in Codync.": "このコンピューターにあるセッションを Codync のボットとして続けます。",
+  "Continue one of its sessions as a bot": "そのセッションの一つをボットとして続ける",
+  "Filter sessions by title or folder": "タイトルまたはフォルダーでセッションを絞り込む",
+  "Filter sessions": "セッションを絞り込む",
+  "Reading OpenCode sessions…": "OpenCode のセッションを読み込んでいます…",
+  "No sessions match": "一致するセッションがありません",
+  "OpenCode has no sessions here yet, or the filter hides them.": "このコンピューターにはまだ OpenCode のセッションがないか、絞り込みで隠れています。",
+  "session": "セッション",
+  "this folder": "このフォルダー",
+  "messages": "件のメッセージ",
+  "Take as a bot": "ボットとして引き継ぐ",
+  "Taking…": "引き継いでいます…",
+  "Continue this pi task as a bot": "この pi タスクをボットとして続ける",
+  "Stop pi first to take the task into a bot": "先に pi を停止してからタスクをボットに引き継いでください"
 }

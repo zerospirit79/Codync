@@ -116,7 +116,7 @@ export type AnalyticsEvent =
   | { event: 'agent_console_action'; action: AgentConsoleAction }
 
 /** What someone did in the agent console; never a command, a folder or a process name. */
-export type AgentConsoleAction = 'agent_started' | 'agent_stopped' | 'terminal_opened' | 'pi_started' | 'pi_continued' | 'pi_stopped' | 'restore_changed' | 'restore_now'
+export type AgentConsoleAction = 'agent_started' | 'agent_stopped' | 'terminal_opened' | 'session_adopted' | 'pi_adopted' | 'pi_started' | 'pi_continued' | 'pi_stopped' | 'restore_changed' | 'restore_now'
 
 /** `track`'s body: the event with its properties, from the desktop app. */
 export const trackBody = (event: AnalyticsEvent) => ({ ...event, app: 'desktop' as const })

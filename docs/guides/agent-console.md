@@ -26,6 +26,16 @@ computer's process table and start terminals on it.
   calls, errors and tokens. The feed pages through the task's sessions (`pi-log`'s events with
   their times and exit codes) and switches between brief and full output. Start, continue and stop
   call the user's own `pi-start` and `pi-stop`; the console never launches a model by itself.
+  **Take as a bot** makes a Codync bot for the selected task: it works in the task folder, is named
+  `pi · <task>`, and its first turn reads `PROGRESS.md`, `phase*.md` and the newest `*.out` (the
+  last `PI-EXIT`), says where the task stands and goes on from there. It uses the `pi` backend when
+  this computer can run it, `opencode` otherwise. A task already taken opens its bot instead of
+  making a second; the button waits while `pi` is running in that folder, so two agents never write
+  it at once.
+- **Processes → Adopt** on an OpenCode row lists the sessions in OpenCode's own database
+  (read-only) and turns one into a bot that continues it: the same agent session, in its own
+  folder, opened by `session/load` before the first message. A session already bound to a bot opens
+  that bot.
 - **Restore** — the systemd --user unit `codync-agent-console.service`, the launches remembered
   in `$CODYNC_HOME/agent-console.json`, and a one-shot "Restore now".
 
@@ -40,6 +50,9 @@ All in `host/src/api/console.rs`; the work is in `host/src/console/`.
 | `consolePiWatch` | — | `{ roots, tasks }` |
 | `consolePiLog` | `{ task, session?, limit? }` | `{ session, events, total }` |
 | `consolePiAction` | `{ task, action, phase?, session?, message? }` | `{ output }` / `{ stopped }` |
+| `consolePiAdopt` | `{ task }` | `{ botId, existing }` |
+| `consoleOpencodeSessions` | — | `{ sessions }` (id, title, cwd, updatedAt, messages) |
+| `consoleAdoptSession` | `{ session }` | `{ botId, existing }` |
 | `consoleOpenTerminal` | `{ cwd, command?, title? }` | `{ terminal, pid }` |
 | `consoleStartAgent` | `{ name, command, cwd, title?, restore? }` | `{ terminal, pid }` |
 | `consoleStopProcess` | `{ pid }` | `{ pid, stopped, forced? }` |
@@ -104,5 +117,8 @@ console at launch. Playwright attaches to the sandbox (`e2e/console.spec.ts`).
   a PTY (as Codync does for agent setup) is the next step if the agents should stay in one window.
 - pi's own TUI is intentionally not started by this console or by its tests. Starting a phase
   needs `pi-start` and an existing phase file.
+- A bot taken from a pi task or an OpenCode session gets a fresh Codync chat: the earlier
+  conversation stays where it was (the task folder's `PROGRESS.md`, OpenCode's session), and only
+  what the agent says from now on appears in Codync.
 - iOS, Android and the terminal UI do not show the console yet. This is a prototype branch; the
   shared client work is the step after the desktop review.

@@ -10,12 +10,12 @@ import { Badge, ConsoleEmpty, ConsoleError, ConsoleLoading, statusLabel, statusT
 import { PiFeed } from './PiFeed'
 import { PiStatus } from './PiStatus'
 import { fmtDuration, phaseStats } from './pi-watch'
-import type { PiTask, PiWatch } from './types'
+import type { ConsolePiAdopted, PiTask, PiWatch } from './types'
 import { useNow } from './use-now'
 import { usePoll } from './use-poll'
 
 /** pi-watch in the window: task folders, phases and timers, session feed, and start/continue/stop. */
-export function PiPane() {
+export function PiPane({ onOpenBot }: { onOpenBot?: (botId: string) => void }) {
   const tr = useTr()
   const { data, error, reload } = usePoll(() => consoleCall<PiWatch>('consolePiWatch', {}, 20_000), 5000)
   const [selected, setSelected] = useState<string | null>(null)
@@ -24,6 +24,7 @@ export function PiPane() {
   const [phase, setPhase] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
+  const [adoptBusy, setAdoptBusy] = useState<string | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [tick, setTick] = useState(0)
 
@@ -73,6 +74,21 @@ export function PiPane() {
     }
   }
 
+  const takeAsBot = async () => {
+    if (!task) return
+    setAdoptBusy(task.path)
+    setFailure(null)
+    analytics.track({ event: 'agent_console_action', action: 'pi_adopted' })
+    try {
+      const { botId } = await consoleCall<ConsolePiAdopted>('consolePiAdopt', { task: task.path }, 60_000)
+      onOpenBot?.(botId)
+    } catch (reason) {
+      setFailure(errorText(reason))
+    } finally {
+      setAdoptBusy(null)
+    }
+  }
+
   if (tasks.length === 0) {
     return <ConsoleEmpty icon="terminal" title={tr('No pi tasks found')} message={data.roots.length ? `Looked in ${data.roots.join(', ')}. A task folder has PROGRESS.md, phase*.md or pi sessions.` : 'No ~/compat or ~/poligon folder on this computer.'} />
   }
@@ -113,6 +129,13 @@ export function PiPane() {
                 <Badge tone={statusTone(task.status)}>{tr(statusLabel(task.status))}</Badge>
                 {task.pids.length ? <span className="console-mono">pid {task.pids.join(', ')}</span> : null}
                 <Spacer />
+                <Button
+                  disabled={busy !== null || adoptBusy !== null || task.pids.length > 0}
+                  title={task.pids.length > 0 ? tr('Stop pi first to take the task into a bot') : tr('Continue this pi task as a bot')}
+                  onClick={() => void takeAsBot()}
+                >
+                  {adoptBusy === task.path ? tr('Taking…') : tr('Take as a bot')}
+                </Button>
                 <Button kind="secondary" onClick={() => void consoleCall('consoleOpenTerminal', { cwd: task.path, title: task.name })}>Terminal</Button>
                 {task.pids.length ? <Button kind="secondary" disabled={busy !== null} onClick={() => void act('stop')}>Stop pi</Button> : null}
               </HStack>

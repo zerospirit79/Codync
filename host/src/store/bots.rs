@@ -78,6 +78,19 @@ impl Store {
         Ok(row.and_then(parse_bot))
     }
 
+    /// The bot (not deleted) whose agent session is `session`, if one is bound to it: an adopted session keeps one bot.
+    pub fn bot_by_session(&self, session: &str) -> Result<Option<BotRow>> {
+        let c = self.db.locked();
+        let row = c
+            .query_row(
+                &format!("SELECT {BOT_COLS} FROM bots WHERE session_id = ?1 AND deleted = 0 ORDER BY rev DESC LIMIT 1"),
+                [session],
+                row_bot,
+            )
+            .optional()?;
+        Ok(row.and_then(parse_bot))
+    }
+
     pub fn save_bot(&self, cfg: &BotConfig) -> Result<i64> {
         let c = self.db.locked();
         let rev = next_rev(&c)?;
@@ -249,6 +262,7 @@ mod tests {
             command: None,
             login_profile: None,
             cwd: "/tmp".into(),
+            session_cwd: None,
             permission: Permission::Ask,
             mode: None,
             model: None,

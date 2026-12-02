@@ -86,7 +86,9 @@ impl Actor {
     /// What every session request carries: the folder and MCP servers, and the memory folders for an agent that
     /// takes folders besides its own.
     fn session_params(&self, servers: &Value, session: Option<&str>) -> Value {
-        let mut params = json!({"cwd": self.cfg.cwd, "mcpServers": servers});
+        // An adopted session opens where it was: `session_cwd`, not the bot's own folder.
+        let cwd = self.cfg.session_cwd.as_deref().unwrap_or(&self.cfg.cwd);
+        let mut params = json!({"cwd": cwd, "mcpServers": servers});
         if let Some(sid) = session {
             params["sessionId"] = sid.into();
         }
@@ -179,6 +181,19 @@ impl Actor {
         self.hub.dev_servers.agent_started(&self.cfg, &conn.acp, &command[0]);
         crate::agent::shim::started(&self.hub, &self.cfg.backend, &conn.acp);
         Ok(conn)
+    }
+
+    /// Opens the main session now, with no turn of its own (`Cmd::Warm`): a bot adopted from an existing agent
+    /// session holds it before the user's first message, which then only prompts it.
+    pub(super) async fn warm_session(&mut self) {
+        if self.turn.is_some() {
+            return;
+        }
+        let opened = self.ensure_session(None).await;
+        self.hub.set_runtime(&self.cfg.id, |r| r.activity = String::new());
+        if let Err(error) = opened {
+            tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't open the adopted session");
+        }
     }
 
     /// `ensure_session` for the turn: a routine run's setup must end by its time limit, and setup cut short

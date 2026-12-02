@@ -20,7 +20,7 @@ const tabs: { id: Tab; label: string }[] = [
 ]
 
 /** The agent console: what this machine has, what runs, pi-watch, and sign-in restore. */
-export function AgentConsoleView() {
+export function AgentConsoleView({ onOpenBot }: { onOpenBot?: (botId: string) => void }) {
   const tr = useTr()
   const [tab, setTab] = useState<Tab>('agents')
   useScreenViewed('agent_console')
@@ -35,8 +35,8 @@ export function AgentConsoleView() {
         <TabChoice label="Agent console sections" selection={tab} options={tabs} onChange={setTab} />
       </div>
       {tab === 'agents' ? <AgentsPane /> : null}
-      {tab === 'processes' ? <ProcessesPane /> : null}
-      {tab === 'pi' ? <PiPane /> : null}
+      {tab === 'processes' ? <ProcessesPane onOpenBot={onOpenBot} /> : null}
+      {tab === 'pi' ? <PiPane onOpenBot={onOpenBot} /> : null}
       {tab === 'restore' ? <RestorePane /> : null}
     </VStack>
   )

@@ -2679,5 +2679,22 @@
   "This session has no events yet.": "此会话还没有事件。",
   "took": "耗时",
   "PROGRESS.md": "PROGRESS.md",
-  "no folder": "无文件夹"
+  "no folder": "无文件夹",
+  "Adopt": "接管",
+  "Adopting…": "正在接管…",
+  "Adopt an OpenCode session": "接管 OpenCode 会话",
+  "Continue a session this computer already has, as a bot in Codync.": "将这台电脑上已有的会话作为 Codync 中的机器人继续。",
+  "Continue one of its sessions as a bot": "将其一个会话作为机器人继续",
+  "Filter sessions by title or folder": "按标题或文件夹筛选会话",
+  "Filter sessions": "筛选会话",
+  "Reading OpenCode sessions…": "正在读取 OpenCode 会话…",
+  "No sessions match": "没有匹配的会话",
+  "OpenCode has no sessions here yet, or the filter hides them.": "这台电脑上还没有 OpenCode 会话，或筛选条件将其隐藏。",
+  "session": "会话",
+  "this folder": "此文件夹",
+  "messages": "条消息",
+  "Take as a bot": "接管为机器人",
+  "Taking…": "正在接管…",
+  "Continue this pi task as a bot": "将此 pi 任务作为机器人继续",
+  "Stop pi first to take the task into a bot": "请先停止 pi，再将任务接管为机器人"
 }

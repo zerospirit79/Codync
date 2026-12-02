@@ -125,6 +125,9 @@ pub enum Cmd {
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     NewSession,
+    /// Opens the bot's session now, with no turn of its own: an adopted agent session is live before the user's
+    /// first message, which then only prompts it.
+    Warm,
     Reconfigure(Box<BotConfig>),
     /// The user wants the bot's own agent again (`switchBack`).
     SwitchBack,

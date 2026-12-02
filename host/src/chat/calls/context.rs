@@ -337,6 +337,7 @@ pub(crate) mod tests {
             command: None,
             login_profile: None,
             cwd: cwd.into(),
+            session_cwd: None,
             permission: Permission::Ask,
             mode: None,
             model: Some("opus".into()),
