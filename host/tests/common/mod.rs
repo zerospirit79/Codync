@@ -19,6 +19,7 @@ fn test_cloud_key() -> String {
 /// Runs `codync-host serve` for `home` until it answers: the process and its base URL. A port
 /// picked here is only free for a moment; when something else takes it before the host binds, the
 /// host exits and this starts it again on another one.
+#[allow(dead_code, reason = "tests on `host::Host` start it through `serve_with`")]
 pub async fn serve(home: &Path) -> (Child, String) {
     serve_with(home, &[]).await
 }
@@ -27,7 +28,8 @@ pub async fn serve(home: &Path) -> (Child, String) {
 pub async fn serve_with(home: &Path, env: &[(&str, &std::ffi::OsStr)]) -> (Child, String) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let _ = std::fs::create_dir_all(home);
-    let log = home.join("host-stderr.log");
+    // The host logs to stdout (`tracing`) and panics to stderr: both go to one file.
+    let log = home.join("host.log");
     let mut last = String::new();
     loop {
         let port = std::net::TcpListener::bind("127.0.0.1:0").expect("free port").local_addr().expect("port").port();
@@ -40,9 +42,13 @@ pub async fn serve_with(home: &Path, env: &[(&str, &std::ffi::OsStr)]) -> (Child
             .env("CODYNC_DEVICE_CERT_KEY", test_cloud_key())
             // A test host leaves the computer's agent CLIs and the user's logins alone.
             .env("CODYNC_AGENT_CHECKS", "off")
+            // And the computer's credential store: its key goes with `home`, so no test can leave one behind.
+            .env("CODYNC_VAULT", "folder")
+            // And no agent outlives a stopped test host: its turns resume as a crash's do (`agent_kept_e2e` turns shims on).
+            .env("CODYNC_AGENT_SHIMS", "off")
             .envs(env.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).map_or_else(|_| Stdio::null(), Stdio::from))
+            .stdout(output(&log))
+            .stderr(output(&log))
             .spawn()
             .expect("start the host");
         while child.try_wait().expect("host state").is_none() {
@@ -55,6 +61,11 @@ pub async fn serve_with(home: &Path, env: &[(&str, &std::ffi::OsStr)]) -> (Child
         }
         assert!(Instant::now() < deadline, "{}", not_started(&log, &last));
     }
+}
+
+/// The end of `log` a test host appends to; nowhere when it can't be opened.
+fn output(log: &Path) -> Stdio {
+    std::fs::OpenOptions::new().create(true).append(true).open(log).map_or_else(|_| Stdio::null(), Stdio::from)
 }
 
 /// Why a test host didn't answer: the last readiness check's error and the end of the host's log.
@@ -80,10 +91,13 @@ pub async fn ready(base: &str, home: &Path) -> Result<(), String> {
 
 /// Stops a test host the way launchd does (SIGTERM), so it shuts down its own
 /// children: a SIGKILL would orphan whatever it had running, such as a harness
-/// sign-in check (`cursor-agent status` then spins forever). Kills it after 5 s.
+/// sign-in check (`cursor-agent status` then spins forever). Kills it after 20 s, this
+/// test's own limit (launchd gives `HOST_EXIT`, 40 s): an agent's background program keeps the host
+/// waiting its whole 10 s exit grace.
 pub fn stop(child: &mut Child) {
-    let _ = Command::new("kill").arg(child.id().to_string()).status();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Where no `kill` delivers it (Windows), waiting would only delay the kill.
+    let signalled = Command::new("kill").arg(child.id().to_string()).status().is_ok_and(|s| s.success());
+    let deadline = Instant::now() + if signalled { Duration::from_secs(20) } else { Duration::ZERO };
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return;
@@ -92,6 +106,24 @@ pub fn stop(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Kills process `pid` at once.
+#[allow(dead_code, reason = "only tests that leave a process of their own use it")]
+pub fn kill(pid: &str) {
+    let mut command = Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
+    if cfg!(windows) {
+        command.args(["/F", "/PID", pid])
+    } else {
+        command.args(["-KILL", pid])
+    };
+    command.status().unwrap();
+}
+
+/// Whether process `pid` still runs.
+#[allow(dead_code, reason = "only tests that follow a process of their own use it")]
+pub fn alive(pid: &str) -> bool {
+    Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success()
 }
 
 /// Waits until `done` holds, checking every 100 ms; fails naming `what` after `within`.
@@ -128,6 +160,18 @@ pub fn python_agent(script: &Path) -> String {
     } else {
         format!("{} -X utf8 -u '{}'", python(), path.replace('\'', "'\\''"))
     }
+}
+
+/// The agent command that runs the Python fixture `fixture` (in `tests/fixtures`) with `args`.
+pub fn fixture_command(fixture: &str, args: &str) -> String {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
+    format!("{} {args}", python_agent(&script))
+}
+
+/// The command of a program that listens on `port` of this computer until it's stopped.
+#[allow(dead_code, reason = "only the tests of dev servers use it")]
+pub fn port_server(port: u16) -> String {
+    fixture_command("port_server.py", &port.to_string())
 }
 
 /// What a client holds after the event stream's catch-up: `{"rev", "bots": [...], "entries": [...]}`,
@@ -180,6 +224,16 @@ pub fn routine_sessions(home: &Path) -> i64 {
             db.query_row("SELECT COUNT(*) FROM kv WHERE k GLOB 'lane.session.*/routine-*'", [], |r| r.get(0))
         })
         .expect("read the host's store")
+}
+
+/// Bot `name`'s own folder in `home`'s store: where its agent runs, and a fixture agent logs.
+#[allow(dead_code, reason = "not every test binary looks folders up")]
+pub fn folder(home: &Path, name: &str) -> std::path::PathBuf {
+    let db = rusqlite::Connection::open(home.join("codync.db")).expect("read the host's store");
+    let sql =
+        "SELECT json_extract(config, '$.cwd') FROM bots WHERE json_extract(config, '$.name') = ?1 AND deleted = 0";
+    let cwd: String = db.query_row(sql, [name], |r| r.get(0)).expect("a bot of that name");
+    cwd.into()
 }
 
 /// Bot `id` in a [`snapshot`] (which also holds the lead bot every host makes).

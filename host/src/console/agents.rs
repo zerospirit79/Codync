@@ -14,7 +14,7 @@ const TOOLS: &[&str] = &["pi-watch", "pi-check", "pi-log", "pi-wait", "pi-start"
 /// Agents installed or runnable here, with their running instances; plus the pi helper tools.
 pub fn list() -> Value {
     let running = running_by_name();
-    let mut agents: Vec<Value> = crate::agent::backends::list()
+    let mut agents: Vec<Value> = codync_agent::backends::list()
         .into_iter()
         .map(|mut agent| {
             let id = agent["id"].as_str().unwrap_or_default().to_owned();
@@ -28,7 +28,7 @@ pub fn list() -> Value {
         if agents.iter().any(|a| a["id"] == *id) {
             continue;
         }
-        let path = crate::agent::backends::which(bin);
+        let path = codync_agent::backends::which(bin);
         let counts = running.get(*id).cloned().unwrap_or_default();
         agents.push(json!({
             "id": id,
@@ -52,7 +52,7 @@ pub fn list() -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
         .filter_map(|name| {
-            let path = crate::agent::backends::which(name);
+            let path = codync_agent::backends::which(name);
             path.map(|p| json!({ "name": name, "path": p.to_string_lossy().into_owned() }))
         })
         .collect();

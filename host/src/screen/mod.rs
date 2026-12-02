@@ -37,6 +37,7 @@ mod cua;
 mod helper;
 #[cfg(target_os = "linux")]
 mod helper_tools;
+mod lock;
 mod permissions;
 mod protocol;
 mod signaling;
@@ -46,6 +47,7 @@ pub use computer::{computer, computer_tools};
 pub use helper::serve_helpers;
 #[cfg(target_os = "linux")]
 pub use helper::supervise_linux_helper;
+pub use lock::WAIT;
 pub use viewer::{IceConfig, watch_viewer};
 
 use crate::LockExt;
@@ -57,11 +59,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
-/// How long after its last computer call a bot still counts as "using the computer".
-const AGENT_HOLD: Duration = Duration::from_secs(20);
 /// Lets the UI react to an action before the follow-up screenshot.
 #[cfg(target_os = "linux")]
 const SETTLE: Duration = Duration::from_millis(400);
@@ -70,16 +70,10 @@ const KV_ENABLED: &str = "screen_enabled";
 
 #[derive(Default)]
 struct Control {
-    /// The phone took over: bots may only look.
-    user: bool,
-    /// The bot using the computer, and when it last did.
-    agent: Option<(String, Instant)>,
-}
-
-impl Control {
-    fn active_agent(&self) -> Option<&str> {
-        self.agent.as_ref().filter(|(_, t)| t.elapsed() < AGENT_HOLD).map(|(b, _)| b.as_str())
-    }
+    /// The device that took over (its key): bots may only look while it has a screen session.
+    user: Option<String>,
+    /// The session using the computer: the computer lock (`lock.rs`).
+    agent: Option<lock::Holder>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -95,12 +89,35 @@ struct Viewer {
     owner: String,
     ice: IceConfig,
     state: ViewerState,
+    /// When `screenPrepare` reserved it (ms).
+    opened_at: i64,
     pending_until: i64,
     link_id: u64,
     signaling: Option<signaling::Signaling>,
 }
 
+/// A finished session, kept until its watcher reports it (`remote_screen_finished`).
+pub struct EndedViewer {
+    /// How far it got: `abandoned` (reserved, never offered), `not_connected` (answered, the picture never
+    /// connected), `connected`, or `failed` (the helper couldn't answer the offer).
+    pub outcome: &'static str,
+    /// Through TURN servers the cloud handed out.
+    pub relay: bool,
+    pub seconds: i64,
+}
+
 impl Viewer {
+    fn ended(&self, now: i64) -> EndedViewer {
+        let outcome = match self.state {
+            ViewerState::Prepared => "abandoned",
+            ViewerState::Started => "not_connected",
+            #[cfg(any(unix, test))]
+            ViewerState::Connected => "connected",
+            ViewerState::Failed => "failed",
+        };
+        EndedViewer { outcome, relay: !self.ice.ice_servers.is_empty(), seconds: (now - self.opened_at).max(0) / 1000 }
+    }
+
     fn started(&self) -> bool {
         !matches!(self.state, ViewerState::Prepared | ViewerState::Failed)
     }
@@ -125,6 +142,8 @@ pub struct Screen {
     status: Mutex<HelperStatus>,
     control: Mutex<Control>,
     sessions: Mutex<HashMap<String, Viewer>>,
+    /// Sessions that ended, until `watch_viewer` reports them.
+    ended: Mutex<HashMap<String, EndedViewer>>,
     driver: cua::Driver,
     #[cfg_attr(windows, expect(dead_code, reason = "Windows has no screen helper yet"))]
     next_link: AtomicU64,
@@ -142,6 +161,7 @@ impl Screen {
             status: Mutex::default(),
             control: Mutex::default(),
             sessions: Mutex::default(),
+            ended: Mutex::default(),
             driver: cua::Driver::default(),
             next_link: AtomicU64::new(1),
             helper_generation,
@@ -177,8 +197,8 @@ impl Screen {
             "capture": st.capture,
             "input": st.input,
             "displays": st.displays,
-            "userControl": c.user,
-            "agentBot": c.active_agent(),
+            "userControl": c.user.is_some(),
+            "agentBot": c.agent.as_ref().map(|h| h.bot.as_str()),
             "computerUse": self.computer_use(),
             "viewers": viewers,
         })

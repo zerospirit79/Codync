@@ -4,6 +4,7 @@
 pub mod artifacts;
 pub mod calls;
 pub mod context;
+pub mod decision;
 pub mod fallbacks;
 pub mod files;
 pub mod group;
@@ -20,6 +21,8 @@ pub mod profile;
 pub mod prompt;
 pub mod reactions;
 pub mod replies;
+pub mod side;
 pub mod skills;
 pub mod team;
 pub mod uploads;
+pub mod work;

@@ -2,11 +2,17 @@
 // only the catalog's events and properties (docs/reference/analytics-events.md): feature use,
 // never content.
 
+import type { AlertAnalyticsKind } from './alerts'
+import type { AccessPage } from './computer-access'
+
 /** Screens, sheets and tabs, named the same on every client. */
 export type Screen =
   | 'chat'
   | 'trace'
   | 'bot_details'
+  | 'bot_computer'
+  | 'bot_browser'
+  | 'side_chat'
   | 'memory'
   | 'routines'
   | 'marketplace'
@@ -19,10 +25,24 @@ export type Screen =
   | 'computer_access'
   | 'library'
   | 'artifact'
+  | 'remote_screen'
+  | 'thread'
+  | 'all_work'
+  | 'workflows'
+  | 'workflow'
+  | 'workflowRun'
+  | 'workflowEditor'
   | 'agent_console'
 
 /** Outbound links, by what they lead to. */
-export type Link = 'github' | 'docs' | 'issues' | 'discord' | 'app_store' | 'demo' | 'tailscale' | 'privacy' | 'support' | 'install_command'
+export type Link = 'github' | 'docs' | 'issues' | 'discord' | 'app_store' | 'demo' | 'tailscale' | 'privacy' | 'support' | 'install_command' | 'whats_new_film' | 'pull_request'
+
+/** What was done in the full-size picture viewer. */
+export type ImageAction = 'zoom' | 'copy_image' | 'copy_name' | 'download'
+/** Where it was done: inside the full-size viewer, or from a picture's menu in a chat or the Library. */
+export type ImageFrom = 'viewer' | 'menu'
+/** Why a picture copy or download failed: its bytes weren't there, couldn't be converted, the clipboard refused them, or the transfer broke. */
+export type ImageFailure = 'unavailable' | 'convert' | 'clipboard' | 'transfer'
 
 export type SignInProvider = 'apple' | 'google' | 'github'
 
@@ -46,19 +66,53 @@ export type ClaimFailure = 'unreachable' | 'refused' | 'host'
 export type AnalyticsEvent =
   | { event: 'app_opened'; at_login: boolean }
   | { event: 'window_opened' }
+  | { event: 'composer_pageup_scrolled_chat' }
   | { event: 'onboarding_completed'; signed_in: boolean }
   | { event: 'computer_access_finished'; ready: boolean; onboarding: boolean }
+  /** Setup reopened on a page saved before the app quit (it started over on its first page before 2.56.0). */
+  | { event: 'computer_access_resumed'; page: AccessPage; advanced: boolean }
   | { event: 'sign_in_started'; provider: SignInProvider }
   | { event: 'sign_in_failed'; provider: SignInProvider; reason: SignInFailure }
   | { event: 'signed_in'; provider?: SignInProvider }
   | { event: 'signed_out' }
   | { event: 'star_prompt_answered'; ask: 'first' | 'second'; starred: boolean }
   | { event: 'link_opened'; link: Link }
+  | { event: 'dev_server_action'; action: 'open' | 'copy' }
+  | { event: 'voice_note_played'; outcome: 'played' }
+  | { event: 'voice_note_played'; outcome: 'failed'; error: 'load' | 'playback' }
   | { event: 'screen_viewed'; screen: Screen }
+  | { event: 'remote_screen_paused'; screen: 'bot_computer' | 'remote_screen' }
+  | { event: 'image_preview_opened' }
+  | { event: 'image_preview_action'; action: ImageAction; from: ImageFrom; outcome: 'done' | 'failed'; error?: ImageFailure }
+  | { event: 'conversation_find_opened' }
+  | { event: 'conversation_find_searched'; found: boolean }
+  | { event: 'quote_opened'; found: boolean }
   | { event: 'voice_call_started'; engine: VoiceCallEngine }
-  | { event: 'voice_call_quality'; engine: VoiceCallEngine; ready_ms?: number; reconnects: number; stuck: VoiceStuck; failure: VoiceFailure }
+  | { event: 'voice_call_quality'; engine: VoiceCallEngine; ready_ms?: number; reconnects: number; stuck: VoiceStuck; failure: VoiceFailure
+      /** Gemini's Google Search was on; `searches`: answers with its suggestions (never the query). */
+      google_search?: true; searches?: number }
   | { event: 'window_recovery'; outcome: WindowRecoveryOutcome }
+  /** A disconnected SSH computer's connection attempt reached a step it no longer shows. */
+  | { event: 'ssh_step_after_disconnect' }
   | { event: 'reach_account_answered'; outcome: ReachOutcome; error?: ClaimFailure }
+  | { event: 'continued_without_account' }
+  | { event: 'join_offer_answered'; outcome: 'added' | 'kept_out' | 'failed' }
+  | { event: 'cloud_key_saved'; outcome: 'saved' | 'refused' | 'failed'; provider: string }
+  | { event: 'cloud_computer_created'; outcome: 'created' | 'refused' | 'failed'; provider: string }
+  | { event: 'cloud_offer_opened'; provider: string }
+  | { event: 'cloud_computer_renamed'; outcome: 'renamed' | 'failed' }
+  | { event: 'cloud_computer_deleted'; outcome: 'deleted' | 'refused' | 'failed'; provider: string }
+  | { event: 'cloud_snapshots_deleted'; outcome: 'deleted' | 'refused' | 'failed'; provider: string }
+  | { event: 'cloud_key_removed'; outcome: 'removed' | 'refused' | 'failed'; provider: string }
+  | { event: 'kofi_invite_shown'; ask: number }
+  | { event: 'kofi_invite_answered'; ask: number; opened: boolean }
+  | { event: 'whats_new_shown' }
+  | { event: 'panel_split'; on: boolean }
+  | { event: 'panel_maximized'; on: boolean }
+  | { event: 'preview_opened'; from: 'address' | 'dev_server' }
+  | { event: 'list_layout_changed'; list: 'bots' | 'threads'; option: 'folder' | 'bot' | 'computer' | 'status' | 'activity'; on: boolean }
+  | { event: 'desktop_notifications_set'; on: boolean }
+  | { event: 'desktop_notification_opened'; kind: AlertAnalyticsKind }
   | { event: 'agent_console_action'; action: AgentConsoleAction }
 
 /** What someone did in the agent console; never a command, a folder or a process name. */

@@ -2,7 +2,7 @@
 //! with deterministic ACP agents: a bot on one computer finds and messages a bot on the other,
 //! that computer's user approves its tool call, and the reply comes back as the sender's turn.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
 mod common;
 
@@ -34,7 +34,8 @@ impl Host {
         Self { child, home, base, token }
     }
 
-    async fn call(&self, method: &str, body: Value) -> Value {
+    /// Whether the host took the call, and its answer.
+    async fn post(&self, method: &str, body: Value) -> (bool, Value) {
         let response = reqwest::Client::new()
             .post(format!("{}/api/{method}", self.base))
             .bearer_auth(&self.token)
@@ -43,21 +44,58 @@ impl Host {
             .send()
             .await
             .unwrap();
-        let status = response.status();
-        let value: Value = response.json().await.unwrap();
-        assert!(status.is_success(), "{method}: {value}");
+        (response.status().is_success(), response.json().await.unwrap())
+    }
+
+    async fn call(&self, method: &str, body: Value) -> Value {
+        let (ok, value) = self.post(method, body).await;
+        assert!(ok, "{method}: {value}");
         value
     }
 
+    /// A call that must be refused: its error text.
+    async fn refused(&self, method: &str, body: Value) -> String {
+        let (ok, value) = self.post(method, body).await;
+        assert!(!ok, "{method} should have been refused: {value}");
+        value["error"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// Stops the host, lets `change` edit its database while it's down, and starts it again on the same data.
+    async fn restart(&mut self, change: impl FnOnce(&rusqlite::Connection)) {
+        common::stop(&mut self.child);
+        change(&rusqlite::Connection::open(self.home.join("codync.db")).unwrap());
+        (self.child, self.base) = common::serve(&self.home).await;
+    }
+
+    /// The saved networks (kv `networks`).
+    fn saved_networks(&self) -> Value {
+        let db = rusqlite::Connection::open(self.home.join("codync.db")).unwrap();
+        let text: String = db.query_row("SELECT v FROM kv WHERE k = 'networks'", [], |row| row.get(0)).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// The first network's rules, once its node has started.
+    async fn rules(&self) -> Value {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let status = self.call("networkStatus", json!({})).await;
+                if status["joined"] == true {
+                    return status["networks"][0]["rules"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the network did not start")
+    }
+
     async fn bot(&self, name: &str) -> String {
-        let cwd = self.home.join(name);
-        std::fs::create_dir_all(&cwd).unwrap();
         let agent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/team_agent.py");
         let result = self
             .call(
                 "createBot",
                 json!({
-                    "name": name, "backend": "custom", "cwd": cwd, "permission": "ask", "notify": false,
+                    "name": name, "backend": "custom", "permission": "ask", "notify": false,
                     "command": common::python_agent(&agent),
                 }),
             )
@@ -102,6 +140,10 @@ async fn two_computers() -> (Host, Host, String, String) {
     assert_eq!((home["computer"].as_str(), home["role"].as_str()), (Some("laptop"), Some("member")));
     let reviewer = desk.bot("Reviewer").await;
     let lead = laptop.bot("Lead").await;
+    // As the computers already in a network are kept when the default became `auto`.
+    let allow = json!({"rules": [{"fromComputer": "*", "fromAgent": "*", "toAgent": "*", "access": "allow"}]});
+    desk.call("setNetworkRules", allow.clone()).await;
+    laptop.call("setNetworkRules", allow).await;
     (desk, laptop, reviewer, lead)
 }
 
@@ -121,6 +163,20 @@ async fn a_bot_messages_a_bot_on_another_computer_and_relays_its_reply() {
     let reviewer_row = bots["bots"].as_array().unwrap().iter().find(|b| b["id"] == "reviewer@desk").cloned().unwrap();
     assert_eq!(reviewer_row["kind"], "codync");
     assert_eq!(laptop.call("teamCall", list("codex")).await["total"], 0);
+
+    // The desk names the lead from its own listing of the laptop, which it takes when asked: until then the
+    // request's notice could only show the address (`lead@laptop`).
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let peers = desk.call("networkPeers", json!({})).await;
+            if computer(&peers, "laptop")["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["id"] == "lead")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the desk never listed the laptop's lead");
 
     // The lead lists the reviewer by its address and messages it; its turn ends at once.
     laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk"})).await;
@@ -152,21 +208,31 @@ async fn a_bot_messages_a_bot_on_another_computer_and_relays_its_reply() {
 async fn a_stopped_or_failed_request_ends_the_senders_notice() {
     let (desk, laptop, reviewer, lead) = two_computers().await;
     // The desk's user stops the reviewer while it waits for approval: the lead's notice ends
-    // cancelled, and nothing wakes the lead.
+    // cancelled, and the lead hears so in a reply turn.
     laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk PERMISSION then stop"})).await;
     desk.wait_for(&reviewer, |e| e["kind"] == "permission" && e["data"]["status"] == "pending").await;
-    desk.call("stop", json!({"botId": reviewer})).await;
+    desk.call("stopWork", json!({"botId": reviewer})).await;
     let stopped = laptop.wait_for(&lead, exchange("cancelled")).await;
     assert!(stopped["data"]["botMessage"]["detail"].as_str().unwrap().starts_with("Reviewer on desk was stopped"));
+    laptop.wait_for(&lead, |e| is_final(e) && e["data"]["text"] == "Relayed: failed").await;
 
-    // A turn that fails comes back as a failure, in a reply turn.
+    // A turn that fails comes back as a failure, in a reply turn too.
     laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk FAIL on purpose"})).await;
     laptop.wait_for(&lead, exchange("failed")).await;
-    let relayed = laptop.wait_for(&lead, |e| is_final(e) && e["data"]["text"] != "Message queued").await;
-    assert_eq!(relayed["data"]["text"], "Relayed: failed");
-    let history = laptop.call("history", json!({"botId": lead})).await;
-    let finals = history["entries"].as_array().unwrap().iter().filter(|e| is_final(e)).count();
-    assert_eq!(finals, 3, "two requests and one reply turn: {history}");
+    let relayed = |e: &Value| is_final(e) && e["data"]["text"] == "Relayed: failed";
+    let finals = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let history = laptop.call("history", json!({"botId": lead})).await;
+            let entries = history["entries"].as_array().unwrap().clone();
+            if entries.iter().filter(|e| relayed(e)).count() == 2 {
+                return entries.iter().filter(|e| is_final(e)).count();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the failure's reply turn did not come");
+    assert_eq!(finals, 4, "two requests and two reply turns");
 }
 
 /// The first `network` event on the host's stream that `predicate` accepts. The stream is open
@@ -275,6 +341,197 @@ async fn a_bot_kept_off_the_network_and_a_deny_rule_keep_letters_out() {
     assert_eq!(answered["data"]["botMessage"]["reply"], "reply: status?", "{answered}");
 }
 
+/// The session modes a bot's agent lists from its next session on, the first the one it opens in.
+fn list_modes(host: &Host, bot: &str, ids: &[&str]) {
+    let modes: Vec<Value> = ids.iter().map(|id| json!({"id": id, "name": id})).collect();
+    let listed = json!({"modes": {"currentModeId": ids[0], "availableModes": modes}});
+    std::fs::write(common::folder(&host.home, bot).join("modes.json"), listed.to_string()).unwrap();
+}
+
+/// The modes the host switched a bot's agent to, in order.
+fn switched(host: &Host, bot: &str) -> Vec<String> {
+    let log = std::fs::read_to_string(common::folder(&host.home, bot).join("modes.jsonl")).unwrap_or_default();
+    log.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_rule_at_ask_holds_a_bot_that_approves_by_itself_to_asking() {
+    let (desk, laptop, reviewer, lead) = two_computers().await;
+    list_modes(&desk, "Reviewer", &["bypassPermissions", "default"]);
+    list_modes(&laptop, "Lead", &["bypassPermissions", "default"]);
+    desk.call("updateBot", json!({"id": reviewer, "permission": "auto"})).await;
+    let pending = |e: &Value| e["kind"] == "permission" && e["data"]["status"] == "pending";
+    let relayed = |text: &'static str| move |e: &Value| is_final(e) && e["data"]["text"] == text;
+
+    // At allow the laptop's request runs as the reviewer is set, so its tool call is approved for it.
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk PERMISSION first"})).await;
+    laptop.wait_for(&lead, relayed("Relayed: reply: PERMISSION first")).await;
+    assert!(switched(&desk, "Reviewer").is_empty(), "it stayed in its own mode");
+
+    // At ask the same request waits for the desk's user, in the agent's asking mode.
+    let rules = json!([{"fromComputer": "laptop", "fromAgent": "*", "toAgent": "*", "access": "ask"}]);
+    let view = desk.call("setNetworkRules", json!({"rules": rules})).await;
+    assert_eq!(view["networks"][0]["rules"][0]["access"], "ask");
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk PERMISSION second"})).await;
+    let card = desk.wait_for(&reviewer, pending).await;
+    assert_eq!(switched(&desk, "Reviewer"), ["default"]);
+    let prompts = std::fs::read_to_string(common::folder(&desk.home, "Reviewer").join("prompts.jsonl")).unwrap();
+    let told = prompts.lines().last().unwrap();
+    assert!(told.contains("a computer the user trusts less than this one"), "{told}");
+
+    // A thread of the reviewer answers it: only reading and answering the user are left to that thread.
+    let thread = card["data"]["thread"]["id"].as_str().expect("a thread's card").to_owned();
+    let tool = |name: &str, arguments: Value| json!({"botId": thread, "name": name, "arguments": arguments});
+    let command = format!("{} -c \"import time; time.sleep(300)\"", common::python());
+    let server = desk.refused("chatCall", tool("start_dev_server", json!({"command": command}))).await;
+    assert!(server.contains("start_dev_server isn't available in this turn"), "{server}");
+    let routine = desk.refused("routineCall", tool("save_routine", json!({}))).await;
+    assert!(routine.contains("save_routine isn't available in this turn"), "{routine}");
+    desk.call("respondPermission", json!({"entryId": card["id"], "optionId": "allow"})).await;
+    laptop.wait_for(&lead, relayed("Relayed: reply: PERMISSION second")).await;
+
+    // The user's own message runs in the chat as the bot is set: only the thread's session was held.
+    desk.call("send", json!({"botId": reviewer, "text": "PERMISSION mine"})).await;
+    desk.wait_for(&reviewer, relayed("reply: PERMISSION mine")).await;
+    assert_eq!(switched(&desk, "Reviewer"), ["default"]);
+
+    // An answer from a computer under a ceiling holds the turn that reads it to the ceiling too.
+    let rules = json!([{"fromComputer": "desk", "fromAgent": "*", "toAgent": "*", "access": "ask"}]);
+    laptop.call("setNetworkRules", json!({"rules": rules})).await;
+    let allow = json!([{"fromComputer": "*", "fromAgent": "*", "toAgent": "*", "access": "allow"}]);
+    desk.call("setNetworkRules", json!({"rules": allow})).await;
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk third"})).await;
+    laptop.wait_for(&lead, relayed("Relayed: reply: third")).await;
+    assert_eq!(switched(&laptop, "Lead"), ["default"]);
+    let prompts = std::fs::read_to_string(common::folder(&laptop.home, "Lead").join("prompts.jsonl")).unwrap();
+    let told = prompts.lines().last().unwrap();
+    assert!(told.contains("these are bot replies") && told.contains("a computer the user trusts less"), "{told}");
+    // The ceiling stands past that turn's end: background work would run without it.
+    let work = json!({"botId": lead, "name": "add_task", "arguments": {"title": "More", "brief": "More"}});
+    let refused = laptop.refused("chatCall", work).await;
+    assert!(refused.contains("add_task isn't available in this turn"), "{refused}");
+
+    // That turn messages no one: the answer's text can't travel on to a bot that isn't held to the ceiling.
+    std::fs::write(common::folder(&desk.home, "Reviewer").join("handoff.json"), r#"{"target":"lead@laptop"}"#).unwrap();
+    std::fs::write(common::folder(&laptop.home, "Lead").join("handoff.json"), r#"{"target":"reviewer@desk"}"#).unwrap();
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk CHAIN"})).await;
+    let stopped = laptop
+        .wait_for(&lead, |e| is_final(e) && e["data"]["text"].as_str().is_some_and(|t| t.starts_with("Chain stopped")))
+        .await;
+    let text = stopped["data"]["text"].as_str().unwrap();
+    assert!(text.contains("a computer the user trusts less"), "{text}");
+}
+
+#[tokio::test]
+async fn a_computer_no_rule_matches_works_under_auto() {
+    let (desk, laptop, reviewer, lead) = two_computers().await;
+    list_modes(&desk, "Reviewer", &["bypassPermissions", "default", "auto"]);
+    desk.call("updateBot", json!({"id": reviewer, "permission": "auto"})).await;
+    let view = desk.call("setNetworkRules", json!({"rules": []})).await;
+    assert_eq!(view["networks"][0]["defaultAccess"], "auto");
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk PERMISSION review"})).await;
+    // Not approved by itself, in a mode no freer than Auto: the fixture's `auto` isn't Claude's, so `default`.
+    let card = desk.wait_for(&reviewer, |e| e["kind"] == "permission" && e["data"]["status"] == "pending").await;
+    assert_eq!(switched(&desk, "Reviewer"), ["default"]);
+    desk.call("respondPermission", json!({"entryId": card["id"], "optionId": "allow"})).await;
+    let relayed = |e: &Value| is_final(e) && e["data"]["text"] == "Relayed: reply: PERMISSION review";
+    laptop.wait_for(&lead, relayed).await;
+}
+
+#[tokio::test]
+async fn a_network_saved_before_the_auto_default_keeps_its_computers_at_allow_once() {
+    let (mut desk, _laptop, _, _) = two_computers().await;
+    desk.call("setNetworkRules", json!({"rules": []})).await;
+    // The network as a host before the `auto` default saved it.
+    desk.restart(|db| {
+        let text: String = db.query_row("SELECT v FROM kv WHERE k = 'networks'", [], |row| row.get(0)).unwrap();
+        let mut networks: Value = serde_json::from_str(&text).unwrap();
+        networks[0].as_object_mut().unwrap().remove("auto_default").expect("saved since the default");
+        db.execute("UPDATE kv SET v = ?1 WHERE k = 'networks'", [networks.to_string()]).unwrap();
+    })
+    .await;
+    // The laptop, already in it, keeps what it had; this computer gets no rule of its own.
+    let kept = json!([{"fromComputer": "laptop", "fromAgent": "*", "toAgent": "*", "access": "allow"}]);
+    assert_eq!(desk.rules().await, kept);
+    assert_eq!(desk.saved_networks()[0]["auto_default"], true);
+    // Kept as the network's rows of the access rules.
+    let view = desk.call("networkStatus", json!({})).await;
+    let rows = &view["accessRules"].as_array().unwrap().iter().find(|g| g["kind"] == "computer").unwrap()["rows"];
+    assert_eq!((&rows[0]["from"], &rows[0]["access"]), (&json!("*@laptop"), &json!("allow")));
+    // Once: what the user changes later stays.
+    desk.call("setNetworkRules", json!({"rules": []})).await;
+    desk.restart(|_| {}).await;
+    assert_eq!(desk.rules().await, json!([]));
+}
+
+#[tokio::test]
+async fn an_agent_that_cant_be_held_to_a_ceiling_doesnt_work_on_the_request() {
+    let (desk, laptop, reviewer, lead) = two_computers().await;
+    // The reviewer's agent lists no modes, so how freely it works can't be told: held to Ask, it doesn't take it.
+    let rules = json!([{"fromComputer": "laptop", "fromAgent": "*", "toAgent": "*", "access": "ask"}]);
+    desk.call("setNetworkRules", json!({"rules": rules})).await;
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk review this"})).await;
+    let failed = laptop.wait_for(&lead, exchange("failed")).await;
+    let detail = failed["data"]["botMessage"]["detail"].as_str().unwrap();
+    assert!(detail.contains("no mode careful enough"), "{detail}");
+    let history = desk.call("history", json!({"botId": reviewer})).await;
+    assert!(!history["entries"].as_array().unwrap().iter().any(is_final), "the reviewer never answered");
+}
+
+#[tokio::test]
+async fn an_agent_that_cant_be_held_to_auto_works_under_its_asking_mode_or_not_at_all() {
+    if common::python_missing() {
+        return;
+    }
+    let (desk, laptop, _reviewer, lead) = two_computers().await;
+    // An agent with no Auto mode, in one that approves every tool call by itself: held to Auto, it works in its
+    // asking mode instead (every request a card), never in the mode it was in.
+    let careful = json!({"name": "Careful", "backend": "custom", "notify": false,
+        "command": common::fixture_command("mode_agent.py", "--noauto")});
+    desk.call("createBot", careful).await;
+    let rules = json!([{"fromComputer": "laptop", "fromAgent": "*", "toAgent": "*", "access": "auto"}]);
+    desk.call("setNetworkRules", json!({"rules": rules})).await;
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE careful@desk review this"})).await;
+    let done = laptop.wait_for(&lead, exchange("completed")).await;
+    let reply = done["data"]["botMessage"]["reply"].as_str().unwrap();
+    assert!(reply.starts_with("mode read-only"), "{done}");
+    // One that lists no modes, so how freely it works can't be told, doesn't take it.
+    laptop.call("send", json!({"botId": lead, "text": "DELEGATE reviewer@desk review this"})).await;
+    let failed = laptop.wait_for(&lead, exchange("failed")).await;
+    assert!(failed["data"]["botMessage"]["detail"].as_str().unwrap().contains("no mode careful enough"), "{failed}");
+}
+
+#[tokio::test]
+async fn the_access_rules_hold_each_networks_rows_and_a_bots_cloud_switch() {
+    let (desk, laptop, reviewer, lead) = two_computers().await;
+    let network = desk.call("networkStatus", json!({})).await["networks"][0]["id"].clone();
+    let rows = json!([{"from": "*@laptop", "to": "*", "access": "deny", "network": network}]);
+    let view = desk.call("setAccessRules", json!({"rows": rows})).await;
+    // Older apps still read the network's rules.
+    let rule = json!({"fromComputer": "laptop", "fromAgent": "*", "toAgent": "*", "access": "deny"});
+    assert_eq!(view["networks"][0]["rules"], json!([rule]));
+    laptop.call("send", json!({"botId": lead, "text": "TRY reviewer@desk review this"})).await;
+    let refused = laptop.wait_for(&lead, is_final).await;
+    assert!(refused["data"]["text"].as_str().unwrap().starts_with("Refused: "), "{refused}");
+    // A bot's Reachable by cloud assistants is its one cloud row; the table shows it, and the bot's switch too.
+    let updated = desk.call("updateBot", json!({"id": reviewer, "reachableByAssistants": false})).await;
+    assert_eq!(updated["bot"]["reachableByAssistants"], false);
+    let view = desk.call("networkStatus", json!({})).await;
+    let cloud = view["accessRules"].as_array().unwrap().iter().find(|g| g["kind"] == "cloud").unwrap().clone();
+    assert_eq!((&cloud["rows"][0]["to"], &cloud["rows"][0]["access"]), (&json!(reviewer), &json!("deny")));
+    assert_eq!(cloud["levels"], json!(["deny", "read", "ask", "auto", "allow"]));
+    // Cloud assistants above deny need the Codync account, which this computer isn't in.
+    let open = json!({"rows": [{"from": "cloud:*", "to": "*", "access": "auto"}]});
+    let refused = reqwest::Client::new()
+        .post(format!("{}/api/setAccessRules", desk.base))
+        .bearer_auth(&desk.token)
+        .json(&open)
+        .send()
+        .await
+        .unwrap();
+    assert!(refused.text().await.unwrap().contains("isn't in your Codync account"));
+}
+
 #[tokio::test]
 async fn a_computer_in_two_networks_keeps_them_apart() {
     let (desk, laptop, _reviewer, lead) = two_computers().await;
@@ -326,4 +583,158 @@ async fn a_computer_in_two_networks_keeps_them_apart() {
     let names: Vec<&str> = left["networks"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["home"]);
     assert!(!desk.home.join(work["network"].as_str().unwrap()).exists());
+}
+
+#[tokio::test]
+async fn a_session_a_rule_opens_takes_letters_from_another_computer_in_its_mailbox() {
+    let (desk, laptop, _, lead) = two_computers().await;
+    let call = |session: Option<&str>, name: &str| {
+        let agent = json!({"kind": "codex", "session": session, "process": "1-e2e", "cwd": "/work/api"});
+        json!({"agent": agent, "name": name, "arguments": {}})
+    };
+    let address = desk.call("agentCall", call(Some("t1"), "whoami")).await["address"].as_str().unwrap().to_owned();
+    let temporary = desk.call("agentCall", call(None, "whoami")).await["address"].as_str().unwrap().to_owned();
+    let offered = async || {
+        let peers = laptop.call("networkPeers", json!({})).await;
+        let agents = computer(&peers, "desk")["agents"].as_array().unwrap().clone();
+        agents.iter().filter_map(|a| a["id"].as_str().map(str::to_owned)).collect::<Vec<_>>()
+    };
+    assert!(!offered().await.contains(&address), "`allow * -> *` doesn't open a session");
+    // It reads its own mail: no one there to hold it to Auto or Ask, so such a rule denies it.
+    let ask = json!({"rules": [{"fromComputer": "*", "fromAgent": "*", "toAgent": address, "access": "ask"}]});
+    let saved = desk.call("setNetworkRules", ask).await;
+    assert_eq!(saved["networks"][0]["rules"][0]["access"], "deny", "{saved}");
+    let view = desk.call("networkView", json!({})).await;
+    let shown: Vec<&str> = view["sessions"].as_array().unwrap().iter().filter_map(|s| s["address"].as_str()).collect();
+    assert_eq!(shown, [address.as_str()], "the temporary one isn't listed");
+    // A rule that names it opens it; never the temporary one.
+    let rules = json!({"rules": [
+        {"fromComputer": "laptop", "fromAgent": "lead", "toAgent": address, "access": "allow"},
+        {"fromComputer": "laptop", "fromAgent": "lead", "toAgent": temporary, "access": "allow"},
+        {"fromComputer": "*", "fromAgent": "*", "toAgent": "*", "access": "allow"},
+    ]});
+    desk.call("setNetworkRules", rules).await;
+    let listed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let agents = offered().await;
+            if agents.contains(&address) {
+                return agents;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the desk never offered the session");
+    assert!(!listed.contains(&temporary), "{listed:?}");
+    // The letter waits in the session's mailbox under its own id, and the session's answer ends the request.
+    laptop.call("send", json!({"botId": lead, "text": format!("DELEGATE {address}@desk hello session")})).await;
+    let mut wait = call(Some("t1"), "check_inbox");
+    wait["arguments"] = json!({"waitSecs": 20});
+    let inbox = desk.call("agentCall", wait).await;
+    let letters = inbox["letters"].as_str().unwrap();
+    assert!(letters.contains("from=\"lead@laptop\"") && letters.contains("hello session"), "{inbox}");
+    let id = letters.split(" id=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap().to_owned();
+    let mut answer = call(Some("t1"), "message_bot");
+    answer["arguments"] = json!({"botId": "lead@laptop", "message": "hi back", "replyTo": id});
+    assert_eq!(desk.call("agentCall", answer).await["status"], "delivered");
+    let answered = |e: &Value| is_final(e) && e.to_string().contains("hi back");
+    laptop.wait_for(&lead, answered).await;
+}
+
+#[tokio::test]
+async fn a_computer_called_cloud_is_named_with_its_network_and_x_at_cloud_is_a_cloud_assistant() {
+    let (desk, laptop) = (Host::start().await, Host::start().await);
+    desk.call("networkCreate", json!({"name": "desk", "connector": "private"})).await;
+    let invite = desk.call("networkInvite", json!({})).await["invite"].as_str().unwrap().to_owned();
+    laptop.call("networkJoin", json!({"invite": invite, "name": "cloud", "connector": "private"})).await;
+    let reviewer = desk.bot("Reviewer").await;
+    laptop.bot("Lead").await;
+    let network = desk.call("networkStatus", json!({})).await["networks"][0]["name"].as_str().unwrap().to_owned();
+    let list = json!({"botId": reviewer, "name": "list_bots", "arguments": {"computer": "cloud"}});
+    let row = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let bots = desk.call("teamCall", list.clone()).await;
+            if let Some(row) = bots["bots"].as_array().and_then(|b| b.first()).cloned() {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the desk never listed the computer called cloud");
+    let id = row["id"].as_str().unwrap();
+    assert!(id.ends_with(&format!("@cloud.{network}")), "always with its network: {row}");
+    // Bare, `@cloud` is a cloud assistant's address, never that computer.
+    let to_cloud =
+        json!({"botId": reviewer, "name": "message_bot", "arguments": {"botId": "lead@cloud", "message": "hi"}});
+    let refused = desk.refused("teamCall", to_cloud).await;
+    assert!(refused.contains("no cloud assistant is called lead@cloud"), "{refused}");
+}
+
+/// What `codync-host network hook <agent>` prints, fed `stdin`, against the host on `port` with `home`'s token.
+async fn hook(home: &std::path::Path, port: &str, agent: &str, stdin: &str, env: &[(&str, &str)]) -> String {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_codync-host"))
+        .args(["network", "hook", agent, "--port", port])
+        .env("CODYNC_HOME", home)
+        .env_remove("CODYNC_BOT")
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.unwrap().unwrap();
+    assert!(output.status.success(), "a hook never fails its agent's step");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn an_agents_hook_tells_its_session_of_new_mail_in_the_shape_its_agent_reads() {
+    let host = Host::start().await;
+    let port = host.base.rsplit(':').next().unwrap();
+    let run = async |agent: &str, stdin: &str, env: &[(&str, &str)]| hook(&host.home, port, agent, stdin, env).await;
+    let event = |name: &str, session: &str| json!({"hook_event_name": name, "session_id": session}).to_string();
+    let told = async |agent: &str, name: &str, session: &str| -> Value {
+        serde_json::from_str(&run(agent, &event(name, session), &[]).await).unwrap()
+    };
+    let tool = |kind: &str, session: &str, name: &str, arguments: Value| {
+        let agent = json!({"kind": kind, "session": session, "process": "1-e2e", "cwd": "/work/api"});
+        json!({"agent": agent, "name": name, "arguments": arguments})
+    };
+    let address = async |kind: &str, session: &str| {
+        host.call("agentCall", tool(kind, session, "whoami", json!({}))).await["address"].as_str().unwrap().to_owned()
+    };
+    let mail = async |to: &str| {
+        let letter = json!({"botId": to, "message": "did the API change?"});
+        host.call("agentCall", tool("claude-code", "s1", "message_bot", letter)).await;
+    };
+    assert_eq!(run("codex", &event("PostToolUse", "t1"), &[]).await, "", "a session its MCP server never registered");
+    let (codex, copilot) = (address("codex", "t1").await, address("copilot", "c1").await);
+    address("claude-code", "s1").await;
+    assert_eq!(run("codex", &event("PostToolUse", "t1"), &[]).await, "", "no mail");
+    mail(&codex).await;
+    // Silent for a bot's own agent, stdin it can't read, an event it doesn't answer, and a host that's down.
+    assert_eq!(run("codex", &event("PostToolUse", "t1"), &[("CODYNC_BOT", "b")]).await, "");
+    assert_eq!(run("codex", "{", &[]).await, "");
+    assert_eq!(run("codex", &event("SessionStart", "t1"), &[]).await, "");
+    assert_eq!(hook(&host.home, "1", "codex", &event("PostToolUse", "t1"), &[]).await, "");
+    // Codex and Grok read `hookSpecificOutput`, Copilot CLI a top-level field; a `Stop` keeps the turn going.
+    let after_tool = told("codex", "PostToolUse", "t1").await;
+    let text = after_tool["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(text.contains("1 letter(s)") && !text.contains("did the API"), "{after_tool}");
+    assert_eq!(run("codex", &event("Stop", "t1"), &[]).await, "", "told once");
+    mail(&codex).await;
+    let stop = told("codex", "Stop", "t1").await;
+    assert!(stop["decision"] == "block" && stop["reason"].as_str().unwrap().contains("2 letter(s)"), "{stop}");
+    mail(&copilot).await;
+    let copilot_told = told("copilot", "PostToolUse", "c1").await;
+    assert!(copilot_told["additionalContext"].as_str().unwrap().contains("1 letter(s)"), "{copilot_told}");
+    let grok = address("grok", "g1").await;
+    mail(&grok).await;
+    let grok_told = told("grok", "PostToolUse", "g1").await;
+    let text = grok_told["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(text.contains("1 letter(s)"), "{grok_told}");
+    assert_eq!(host.call("agentCall", tool("codex", "t1", "whoami", json!({}))).await["tier"], "turn");
 }

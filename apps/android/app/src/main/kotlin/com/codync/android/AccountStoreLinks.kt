@@ -9,6 +9,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 
 // Pairing and the links notifications, widgets and other apps open.
 
@@ -22,17 +25,19 @@ internal fun AccountStore.pair(text: String, via: PairedVia) {
         state.first { !it.loading }
         mutableState.update { it.copy(pairing = true, error = null) }
         try {
-            val link = Pairing.shortCode(text)?.let { code -> (cloud ?: throw IOException(NO_PROOF)).pairingLink(code) } ?: text
-            val pairing = Pairing.parse(link, BuildConfig.URL_SCHEME)
+            val link = Pairing.shortCode(text)?.let { code -> (cloud ?: throw IOException(SIGN_IN_FOR_SHORT_CODE)).pairingLink(code) } ?: text
+            val client = cloud
+            // Signed out: not over the Codync relay, and only a computer in no account lets it in (iOS `AccountStore.pair`).
+            val pairing = Pairing.parse(link, BuildConfig.URL_SCHEME).let { if (client == null && relayHost(it.computer.cloud) == null) it.withoutRelay else it }
+            if (pairing.computer.urls.isEmpty() && pairing.computer.cloud == null) throw IOException(NO_DIRECT_ADDRESS)
             val old = state.value.computers.firstOrNull { it.id == pairing.computer.id }
             require(old == null || old.signKey == pairing.computer.signKey) { "This computer's identity changed. Start over before pairing again." }
             val identity = withContext(Dispatchers.IO) { local.identity() }
             mutableState.update { it.copy(pairingCheck = pairing.checkCode(identity)) }
-            val certificate = accountProof()
-            val client = cloud
-            // Without a claim a computer in no account still lets the phone in; it joins the account on a later connection.
+            val certificate = client?.let { accountProof() }
+            // Without a claim a computer in no account still lets the phone in and stays out of the account.
             val claim = client?.let { bestEffort("start a claim") { it.createClaim() } }
-            val paired = HostConnector.pair(pairing, identity, Build.MODEL.take(100), certificate, claim)
+            val paired = HostConnector.pair(pairing, identity, Build.MODEL.take(100), certificate, claim, BuildConfig.VERSION_NAME)
             // Picked on this phone: pairing again keeps them (iOS `AccountStore.pair`).
             val computer = paired.computer.keepingDevicePicks(old)
             transitions.withLock { addComputer(computer) }
@@ -42,7 +47,9 @@ internal fun AccountStore.pair(text: String, via: PairedVia) {
             Analytics.completeOnboarding(OnboardingVia.Paired)
             // The computer signed this account's claim: the account takes it in.
             val signed = paired.claim
-            if (claim != null && signed != null) joinAccount(computer.id) { claim to signed }
+            if (claim != null && signed != null) contextScope.launch {
+                bestEffort("join the account") { joinAccount(computer.id) { claim to signed } }
+            }
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) {
             val reason = PairingFailure.of(error)
@@ -74,25 +81,53 @@ private suspend fun AccountStore.accountProof(): DeviceCertificate {
 }
 
 private const val NO_PROOF = "Connect to the internet to pair, so Codync can confirm your account."
+private const val NO_DIRECT_ADDRESS = "This computer shows no Wi-Fi or Tailscale address. Connect it to a network, or sign in to pair through Cloudflare."
+private const val SIGN_IN_FOR_SHORT_CODE = "Short codes need an account. Scan the computer's QR code instead, or sign in."
 
 /**
- * The computer signs this account's claim ([sign]: while letting this phone in, or later through `joinAccount` when its
- * hello asks), and the phone, which holds the account's session, completes it in the background (iOS
- * `AccountStore.joinAccount`). One at a time per computer; the computer decides whether a join that failed here is asked
- * for again.
+ * Add to account: the computer asks its user, then signs the claim (iOS `AccountStore.addToAccount`). Without it, the
+ * computer stays reachable only over Wi-Fi or Tailscale.
  */
-internal fun AccountStore.joinAccount(id: String, sign: suspend (CloudClient) -> Pair<PairingClaim, JsonObject>) {
-    val client = cloud ?: return
-    if (!joining.add(id)) return
+internal fun AccountStore.addToAccount(store: AppStore) {
+    val active = store.channel ?: return
+    val id = store.id
+    if (id in state.value.addingToAccount || id in joining || cloud == null) return
+    Analytics.capture(AnalyticsEvent.AddToAccountAsked)
     contextScope.launch {
         try {
-            val joined = bestEffort("join the account") {
-                val (claim, signed) = sign(client)
-                client.completeClaim(claim.claimId, signed)
+            val code = withContext(Dispatchers.IO) { store.state.value.computer.checkCode(local.identity()) }
+            mutableState.update { it.copy(addingToAccount = it.addingToAccount + (id to code)) }
+            joinAccount(id) { client ->
+                val certificate = accountProof()
+                val claim = client.createClaim()
+                val body = buildJsonObject {
+                    put("claimId", claim.claimId); put("nonce", claim.nonce); put("certificate", certificate.json)
+                }
+                // The computer may be waiting for its user to answer (up to 90 seconds).
+                claim to active.call("joinAccount", body, timeoutMillis = 120_000).jsonObject
             }
-            if (joined != null) refreshCloud()
-        } finally { joining.remove(id) }
+            Analytics.capture(AnalyticsEvent.AddToAccountCompleted)
+        } catch (error: CancellationException) { throw error }
+        catch (error: Exception) {
+            android.util.Log.i("Codync", "Couldn't join the account: ${error.message}")
+            Analytics.capture(AnalyticsEvent.AddToAccountFailed(AddToAccountFailure.of(error)))
+            showError(error)
+        } finally { mutableState.update { it.copy(addingToAccount = it.addingToAccount - id) } }
     }
+}
+
+/**
+ * The computer signs this account's claim ([sign]: while letting this phone in, or later when asked to from here), and
+ * the phone, which holds the account's session, completes it (iOS `AccountStore.joinAccount`). One at a time per computer.
+ */
+private suspend fun AccountStore.joinAccount(id: String, sign: suspend (CloudClient) -> Pair<PairingClaim, JsonObject>) {
+    val client = cloud
+    if (client == null || !joining.add(id)) return
+    try {
+        val (claim, signed) = sign(client)
+        client.completeClaim(claim.claimId, signed)
+        refreshCloud()
+    } finally { joining.remove(id) }
 }
 
 /** [step] of joining the account, which pairing goes on without: a failure is only logged. */
@@ -104,6 +139,54 @@ private suspend fun <T> bestEffort(what: String, step: suspend () -> T): T? = tr
 internal suspend fun AccountStore.activated(): AccountContext = state.first { current -> !current.loading &&
     (current.account.ready || !current.account.configured || current.account.error != null) &&
     current.contextId == LocalStore.referenceId(current.account.userId ?: "local") }
+
+/** Opens the Workflows tab on one computer, and one workflow when [id] is set. */
+internal fun AccountStore.focusWorkflows(computerId: String, id: String? = null, runId: String? = null, stepId: String? = null) {
+    openBot(null)
+    stores.value.forEach { store ->
+        if (store.id == computerId) {
+            if (id == null) store.openWorkflows() else store.showWorkflow(id, runId, stepId)
+        } else store.closeWorkflows()
+    }
+    mutableState.update { it.copy(error = null, navigationRequest = it.navigationRequest + 1, navigationPage = LinkPage.Workflows) }
+}
+
+/** Opens a notification's `codync://bot` [uri] once its account is active: checks it names this account and a paired
+ *  computer, then, unless the account changed meanwhile, runs [then] with where it points. Each failure shows why. */
+internal fun AccountStore.openNotification(uri: Uri, then: (BotDestination) -> Unit) {
+    linkJob?.cancel()
+    linkJob = viewModelScope.launch {
+        val completed = withTimeoutOrNull(30_000) {
+            val ready = activated()
+            val destination = try { BotDestination.parse(uri.toString(), BuildConfig.URL_SCHEME) }
+            catch (_: Exception) {
+                mutableState.update { it.copy(error = "This notification has an invalid destination.") }
+                return@withTimeoutOrNull true
+            }
+            if (destination.scope != ready.contextId) {
+                mutableState.update { it.copy(error = "Switch to the account used by this notification to open its bot.") }
+                return@withTimeoutOrNull true
+            }
+            if (store(destination.computerId) == null) {
+                mutableState.update { it.copy(error = "This notification's computer is no longer paired here.") }
+                return@withTimeoutOrNull true
+            }
+            if (state.value.generation == ready.generation) then(destination)
+            true
+        }
+        if (completed == null) mutableState.update { it.copy(error = "Couldn't open this notification yet. Reconnect and try again.") }
+    }
+}
+
+/** A thread's alert ([threadId] in its bot's `codync://bot` link): the Threads tab, which opens the thread once its
+ *  computer's roster has it (iOS `pendingThread`). */
+fun AccountStore.openThreadLink(uri: Uri, threadId: String) = openNotification(uri) { destination ->
+    navigate(LinkPage.Threads)
+    mutableState.update { it.copy(threadLink = ThreadLink(destination.computerId, destination.botId, threadId)) }
+}
+
+/** The Threads tab opened the notification's thread. */
+internal fun AccountStore.threadLinkOpened() = mutableState.update { it.copy(threadLink = null) }
 
 /** Closes what's open, then shows [page] over the roster. */
 private fun AccountStore.navigate(page: LinkPage) {
@@ -169,18 +252,33 @@ private fun AccountStore.whenActivated(open: (AccountContext) -> Unit) {
     linkJob = viewModelScope.launch { withTimeoutOrNull(30_000) { activated() }?.let(open) }
 }
 
-/** Text another app shared waits for a bot to go to (`ShareToBot`), once the account has loaded. */
-fun AccountStore.share(text: String) = whenActivated {
+/** What another app shared waits for a bot to go to (`ShareToBot`), once the account has loaded. */
+fun AccountStore.share(content: SharedContent) = whenActivated {
     navigate(LinkPage.Bots)
-    mutableState.update { it.copy(sharing = text) }
+    mutableState.update { it.copy(sharing = content) }
 }
 
-/** The shared text goes after what's in [to]'s message box, and its chat opens. */
-fun AccountStore.sendShared(to: BotDestination) {
-    val text = state.value.sharing ?: return
-    store(to.computerId)?.appendDraft(to.botId, text)
+/**
+ * The share goes to [to] as one message, the way its message box sends one ([AppStore.sendShared]); that chat becomes the
+ * most recent in Recent and opens, and the share sheet closes. Throws what stopped it, for the sheet to show. [pasted]: what
+ * came from the other app ([SharedContent.pasted]); [recent]: [to] was picked from Recent.
+ */
+internal suspend fun AccountStore.sendShared(to: BotDestination, text: String, uris: List<Uri>, pasted: List<String>, recent: Boolean) {
+    fun report(outcome: ShareOutcome, error: ShareError? = null) =
+        Analytics.capture(AnalyticsEvent.ShareSent(outcome, uris.size, text.isNotBlank(), recent, error))
+    val store = store(to.computerId) ?: throw IOException(SHARE_FAILED)
+    val files = try { store.importAll(uris) }
+        catch (error: CancellationException) { throw error }
+        catch (error: Exception) { report(ShareOutcome.Failed, ShareError.Read); throw error }
+    val outcome = try { store.sendShared(to.botId, text, files, pasted) }
+        catch (error: CancellationException) { throw error }
+        catch (error: Exception) { report(ShareOutcome.Failed, ShareError.Send); throw error }
+    report(outcome)
+    val recipients = state.value.shareRecipients.recorded(ShareRecipient(to.computerId, to.botId))
     openBot(to)
-    finishSharing()
+    mutableState.update { it.copy(shareRecipients = recipients, sharing = null) }
+    // Saved even as the closing sheet's scope ends; only a convenience, so a failure is let go: the message went either way.
+    withContext(NonCancellable + Dispatchers.IO) { runCatching { local.saveShareRecipients(recipients) } }
 }
 
 fun AccountStore.finishSharing() = mutableState.update { it.copy(sharing = null) }

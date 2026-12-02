@@ -1,7 +1,7 @@
 //! A real host and built-in MCP process, with deterministic ACP agents instead
 //! of paid providers. Exercises discovery, messages, approval and the reply's way back.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
 mod common;
 
@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Child;
 use std::time::Duration;
+
+/// How long a team flow may take: a chain of 8 handoffs each way runs close to 20 s on Windows CI.
+const FLOW: Duration = Duration::from_mins(1);
 
 struct Host {
     child: Child,
@@ -51,14 +54,12 @@ impl Host {
     }
 
     async fn bot(&self, name: &str) -> String {
-        let cwd = self.home.join(name);
-        std::fs::create_dir_all(&cwd).unwrap();
         let agent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/team_agent.py");
         let result = self
             .call(
                 "createBot",
                 json!({
-                    "name": name, "backend": "custom", "cwd": cwd, "permission": "ask", "notify": false,
+                    "name": name, "backend": "custom", "permission": "ask", "notify": false,
                     "command": common::python_agent(&agent),
                 }),
             )
@@ -67,7 +68,7 @@ impl Host {
     }
 
     async fn wait_for(&self, bot: &str, predicate: impl Fn(&Value) -> bool) -> Value {
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(FLOW, async {
             loop {
                 let history = self.call("history", json!({"botId": bot})).await;
                 if let Some(entry) = history["entries"].as_array().unwrap().iter().find(|e| predicate(e)) {
@@ -81,7 +82,7 @@ impl Host {
     }
 
     async fn wait_finished(&self) -> Value {
-        let completed = tokio::time::timeout(Duration::from_secs(20), async {
+        let completed = tokio::time::timeout(FLOW, async {
             loop {
                 let sync = common::snapshot(&self.base, &self.token).await;
                 let mut notices =
@@ -99,7 +100,7 @@ impl Host {
     }
 
     fn fixture_log(&self, bot: &str, file: &str) -> Vec<Value> {
-        std::fs::read_to_string(self.home.join(bot).join(file))
+        std::fs::read_to_string(common::folder(&self.home, bot).join(file))
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -122,6 +123,8 @@ async fn a_bot_messages_another_and_relays_its_reply_to_the_user() {
     let host = Host::start().await;
     let lead = host.bot("lead").await;
     let reviewer = host.bot("reviewer").await;
+    // Answers in its chat, not in its box (`work_e2e` has that): these are about the chat's own queue and trace.
+    host.call("updateBot", json!({"id": reviewer, "manageTeam": true})).await;
     host.call("send", json!({"botId": lead, "text": format!("DELEGATE {reviewer}")})).await;
     let permission = host.wait_for(&reviewer, |e| e["kind"] == "permission" && e["data"]["status"] == "pending").await;
     // The lead didn't wait: its turn ended as soon as the request was queued.
@@ -173,6 +176,8 @@ async fn a_bot_request_answers_the_sender_and_never_the_user() {
     let host = Host::start().await;
     let lead = host.bot("lead").await;
     let reviewer = host.bot("reviewer").await;
+    // Answers in its chat, not in its box (`work_e2e` has that): these are about the chat's own queue and trace.
+    host.call("updateBot", json!({"id": reviewer, "manageTeam": true})).await;
     host.call("send", json!({"botId": lead, "text": format!("DELEGATE_REPORT {reviewer}")})).await;
     host.wait_for(&lead, |e| e["kind"] == "agent" && e["data"]["text"] == "Relayed: Answer for the requesting bot")
         .await;
@@ -195,6 +200,8 @@ async fn user_report_queued_behind_a_request_is_delivered_in_the_recipient_chat(
     let host = Host::start().await;
     let lead = host.bot("lead").await;
     let reviewer = host.bot("reviewer").await;
+    // Answers in its chat, not in its box (`work_e2e` has that): these are about the chat's own queue and trace.
+    host.call("updateBot", json!({"id": reviewer, "manageTeam": true})).await;
     host.call("send", json!({"botId": lead, "text": format!("DELEGATE {reviewer}")})).await;
     let permission = host.wait_for(&reviewer, |e| e["kind"] == "permission" && e["data"]["status"] == "pending").await;
     host.call("send", json!({"botId": reviewer, "text": "REPORT"})).await;
@@ -229,7 +236,8 @@ async fn message_ping_pong_stops_at_the_hop_limit_and_a_new_user_turn_can_delega
     let first = host.bot("first").await;
     let second = host.bot("second").await;
     for (name, target) in [("first", &second), ("second", &first)] {
-        std::fs::write(host.home.join(name).join("handoff.json"), json!({"target": target}).to_string()).unwrap();
+        std::fs::write(common::folder(&host.home, name).join("handoff.json"), json!({"target": target}).to_string())
+            .unwrap();
     }
     let mut previous_rev = 0;
     // `first` passes the chain on from each reply turn and `second` hands it back, so only the hops each reply
@@ -254,4 +262,13 @@ async fn message_ping_pong_stops_at_the_hop_limit_and_a_new_user_turn_can_delega
         assert_eq!(notices, chain * 8 * 2, "the ninth handoff must never be queued");
         previous_rev = sync["rev"].as_i64().unwrap();
     }
+    // Each stopped chain left the user one Continue notice, which sends `first` "Continue" as the user's message.
+    let sync = common::snapshot(&host.base, &host.token).await;
+    let entries = sync["entries"].as_array().unwrap();
+    let continues: Vec<_> = entries.iter().filter(|e| e["data"]["continueChain"] == true).collect();
+    assert_eq!(continues.len(), 2, "one notice a stopped chain");
+    let sent = host.call("continueChain", json!({"entryId": continues[1]["id"]})).await;
+    assert_eq!(sent["entry"]["kind"], "user");
+    assert_eq!(sent["entry"]["data"]["text"], "Continue");
+    host.wait_finished().await;
 }

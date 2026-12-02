@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
         ThinkingDetails.initialize(applicationContext)
         NativeAccounts.initialize(this)
         Analytics.start(applicationContext)
+        WhatsNew.start(applicationContext)
         // Clerk's session, not the UI's copy of it: right as sign-in and sign-out happen.
         Analytics.userId = NativeAccounts::activeUserId
         NotificationDisplay.channels(this)
@@ -94,10 +95,12 @@ class MainActivity : ComponentActivity() {
                             isAppearanceLightNavigationBars = !darkBars
                         }
                     }
-                    CodyncTheme(dark = dark) { OverlayRoot { CodyncApp(state, computers, accounts)
+                    ReviewInvitationEffect()
+                    var launching by remember { mutableStateOf(true) }
+                    CodyncTheme(dark = dark) { OverlayRoot { CodyncApp(state, computers, accounts, launching)
                         // Held while sign-in restores too: signed out, the app is only the welcome.
                         LaunchLayer(state.loading || state.account.restoring,
-                            state.computers.all { computers[it.id]?.widgetBotsCurrent == true }) } }
+                            state.computers.all { computers[it.id]?.widgetBotsCurrent == true }) { launching = false } } }
                 }
             }
         }
@@ -116,6 +119,11 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         handle(intent)
     }
+    /** Every touch, seen before (and never taken from) the app: a remote screen pauses when they stop. */
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        AppTouches.touched()
+        return super.dispatchTouchEvent(event)
+    }
     override fun onStart() {
         super.onStart(); accounts.setForeground(true); Analytics.becameActive(applicationContext)
         lifecycleScope.launch { AppUpdates.refresh(applicationContext) }
@@ -128,9 +136,10 @@ class MainActivity : ComponentActivity() {
     }
     private fun handle(intent: Intent?) {
         if (intent?.action == LiveShortcut.ACTION) { accounts.talkToLead(); return }
-        // Text shared from another app, handed over by `ShareActivity`.
+        // Text and files shared from another app, handed over by `ShareActivity` (the files in the clip, with their read grant).
         if (intent?.action == Intent.ACTION_SEND) {
-            intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let(accounts::share)
+            val shared = SharedContent.from(intent, packageName)
+            if (!shared.isEmpty) accounts.share(shared)
             return
         }
         val uri = intent?.data ?: return
@@ -143,7 +152,15 @@ class MainActivity : ComponentActivity() {
             accounts.pair(uri.toString(), PairedVia.Link)
         }
         // Retain the scoped, non-secret destination for Activity/process restoration.
-        if (uri.scheme == BuildConfig.URL_SCHEME && uri.host in setOf("bot", "usage")) accounts.openLink(uri)
+        if (uri.scheme == BuildConfig.URL_SCHEME && uri.host in setOf("bot", "usage")) {
+            val workflowId = intent.getStringExtra(NotificationDisplay.WORKFLOW_ID) ?: uri.getQueryParameter("workflow")
+            val runId = intent.getStringExtra(NotificationDisplay.RUN_ID) ?: uri.getQueryParameter("run")
+            val stepId = intent.getStringExtra(NotificationDisplay.STEP_ID) ?: uri.getQueryParameter("step")
+            val threadId = intent.getStringExtra(NotificationDisplay.THREAD_ID) ?: uri.getQueryParameter("thread")
+            if (uri.host == "bot" && !workflowId.isNullOrBlank()) accounts.openWorkflowLink(uri, workflowId, runId, stepId)
+            else if (uri.host == "bot" && !threadId.isNullOrBlank()) accounts.openThreadLink(uri, threadId)
+            else accounts.openLink(uri)
+        }
         if (uri.scheme == BuildConfig.URL_SCHEME && uri.host == "oauth") { intent.data = null; accounts.finishConnectorSignIn(uri) }
         if (uri.scheme == BuildConfig.URL_SCHEME && uri.host == "screen") { intent.data = null; accounts.openScreenLink() }
         if (uri.scheme == BuildConfig.URL_SCHEME && uri.host == "computers") { intent.data = null; accounts.openPage(LinkPage.Computers) }

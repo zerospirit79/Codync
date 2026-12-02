@@ -1,5 +1,6 @@
 import type { CallError } from '@shared/ipc'
 import { isChat, isReplyable, normalizeBot, quoteOf, type Bot, type BotDraft, type Entry, type GroupDraft } from '@shared/models'
+import { DEFAULT_THREADS, normalizeWork, wireMaxThreads } from '@shared/work'
 import * as story from './story'
 
 // An in-memory codync-host for the website demo: the methods the renderer calls, with the
@@ -11,29 +12,57 @@ const TYPING_MS = 1500
 export const DEMO_UNAVAILABLE = 'Not available in the web demo. Install Codync to use this.'
 
 export class FakeHost {
-  readonly hostId = 'demo-host'
   private rev = 0
   private seq = 0
   private bots = new Map<string, Bot>()
   private entries: Entry[] = []
+  /** The threads' transcripts, each entry under its thread's id. */
+  private threadEntries: Entry[] = []
   private listeners = new Set<(line: string) => void>()
   private turns = new Map<string, number>()
   private nextReply = new Map<string, number>()
   /** Already chosen, so the demo never asks for consent. */
   private analytics = true
+  private threadKeepDays = 0
 
   constructor(
     readonly version: string,
+    private readonly computer: story.DemoComputer,
     now = Date.now(),
   ) {
-    for (const b of story.bots) {
-      this.bots.set(b.id, normalizeBot({ ...b, cwd: b.kind === 'group' ? '' : story.cwd, createdAt: now - 86_400_000, permission: b.permission ?? 'auto' }))
+    for (const b of computer.bots) {
+      // Each bot lives in its own folder and works on the demo's project (a git repository), as a host with projects has it.
+      const place = b.kind === 'group' ? { cwd: '' } : { ...home(b.id), projects: [story.cwd], projectGitRepos: [true], worktreeMode: 'sideBySide' as const, maxThreads: DEFAULT_THREADS, slowNearLimit: true }
+      this.bots.set(b.id, normalizeBot({ ...b, ...place, createdAt: now - 86_400_000, permission: b.permission ?? 'auto' }))
     }
-    for (const s of story.entries) this.add({ botId: s.botId, kind: s.kind, data: s.data }, s.id, now - s.at * 60_000, false)
+    for (const s of computer.entries) this.add({ botId: s.botId, kind: s.kind, data: s.data }, s.id, now - s.at * 60_000, false)
+    this.seedThreads(computer.threads ?? [], now)
     for (const b of this.bots.values()) {
       this.refreshPreview(b)
       b.rev = ++this.rev
     }
+  }
+
+  /** Each seeded thread as a task of its bot's box, its transcript under the thread's id. */
+  private seedThreads(threads: story.SeedThread[], now: number) {
+    for (const t of threads) {
+      const bot = this.bots.get(t.botId)
+      if (!bot) continue
+      const startedAt = now - t.at * 60_000
+      const [task] = normalizeWork([{
+        id: `task-${t.id}`, title: t.title, status: t.status, thread: t.id, createdAt: startedAt, startedAt, endedAt: startedAt + t.ran * 60_000,
+        result: t.result ?? '', talk: t.origin === 'user', source: t.routine ? { kind: 'routine', id: t.routine } : null, origin: t.origin, dot: t.dot ?? null,
+      }])
+      if (task) bot.work = [...bot.work, task]
+      t.said.forEach((line, at) => {
+        const time = startedAt + at * 60_000
+        this.threadEntries.push({ id: `${t.id}-${at}`, botId: t.id, kind: line.kind, data: { text: line.text, ...(line.kind === 'agent' ? { final: true } : { from: at === 0 ? 'host' : undefined }) }, seq: ++this.seq, rev: ++this.rev, turn: 1, createdAt: time, updatedAt: time })
+      })
+    }
+  }
+
+  get hostId() {
+    return `${this.computer.id}-host`
   }
 
   // MARK: events
@@ -44,7 +73,7 @@ export class FakeHost {
       ...[...this.bots.values()].filter((b) => b.rev > since).map((b) => ({ rev: b.rev, line: { type: 'bot', rev: b.rev, bot: this.botJSON(b) } })),
       ...this.entries.filter((e) => e.rev > since).map((e) => ({ rev: e.rev, line: { type: 'entry', rev: e.rev, entry: e } })),
     ].sort((a, b) => a.rev - b.rev)
-    const hello = { type: 'hello', hostId: this.hostId, computerId: story.COMPUTER_ID, rev: this.rev, usage: story.usage(Date.now()), screen: null }
+    const hello = { type: 'hello', hostId: this.hostId, computerId: this.computer.id, rev: this.rev, usage: story.usage(Date.now()), screen: null }
     let open = true
     const listener = (line: string) => open && onData(line)
     setTimeout(() => {
@@ -76,13 +105,22 @@ export class FakeHost {
     this.emit({ type: 'entry', rev: e.rev, entry: e })
   }
 
-  /** The host's `bot_json`: a group is busy while one of its members works in it. */
-  private botJSON(b: Bot): Bot {
-    if (b.kind !== 'group') return b
+  /** The host's `bot_json` (`maxThreads` as it sends it): a group is busy while one of its members works in it. */
+  private botJSON(b: Bot) {
+    const waiting = this.waitingCards(b.id)
+    // The chat's one dot: amber while a card waits, else the ink while something is unread.
+    const dot: Bot['dot'] = waiting > 0 ? 'needsYou' : b.unread > waiting ? 'unread' : null
+    const chat = { ...b, maxThreads: wireMaxThreads(b.maxThreads), waiting, dot }
+    if (b.kind !== 'group') return chat
     const busy = b.members.map((m) => this.bots.get(m)).find((m) => m && m.status !== 'idle' && m.workingChat === b.id)
     return busy
-      ? { ...b, status: busy.status, activity: busy.activity, startedAt: busy.startedAt, workingChat: b.id }
-      : b
+      ? { ...chat, status: busy.status, activity: busy.activity, startedAt: busy.startedAt, workingChat: b.id }
+      : chat
+  }
+
+  /** The permission cards in a chat still waiting on the user: its badge counts them until they're answered. */
+  private waitingCards(chat: string) {
+    return this.entries.filter((e) => e.kind === 'permission' && e.botId === chat && e.data.status === 'pending').length
   }
 
   // MARK: entries
@@ -142,7 +180,7 @@ export class FakeHost {
 
   private replyText(botId: string) {
     if (this.pending(botId)) return story.waitingReply
-    const pool = story.replies[botId] ?? ['Got it. I\'ll take a look and report back.']
+    const pool = this.computer.replies[botId] ?? ['Got it. I\'ll take a look and report back.']
     const i = this.nextReply.get(botId) ?? 0
     this.nextReply.set(botId, i + 1)
     return pool[i % pool.length]!
@@ -166,8 +204,8 @@ export class FakeHost {
     switch (method) {
       case 'hello':
         return {
-          hostId: this.hostId, computerId: story.COMPUTER_ID, signKey: '', boxKey: '', cloud: null, name: story.HOST_NAME,
-          version: this.version, minApp: this.version, os: 'macos', device: 'MacBookPro', home: '/Users/demo', rev: this.rev, analytics: this.analytics,
+          hostId: this.hostId, computerId: this.computer.id, signKey: '', boxKey: '', cloud: null, name: this.computer.name,
+          version: this.version, minApp: this.version, os: 'macos', device: this.computer.device, home: '/Users/demo', projects: true, threadPlace: true, worktreeFill: true, threadFolders: true, unlimitedThreads: true, rev: this.rev, analytics: this.analytics, threadKeepDays: this.threadKeepDays,
           urls: [], backends: [
             { id: 'claude', name: 'Claude Code', available: true, installed: true, signedIn: true, command: 'claude', installHint: '' },
             { id: 'codex', name: 'Codex', available: true, installed: true, signedIn: true, command: 'codex', installHint: '' },
@@ -185,15 +223,23 @@ export class FakeHost {
         const chat = this.bots.get(str('botId'))
         if (!chat) throw fail('That bot was deleted.')
         const target = this.entries.find((e) => e.id === str('replyTo') && e.botId === chat.id && isReplyable(e))
-        const replyTo = target && quoteOf(target)
+        const replyTo = target && quoteOf(target, str('replyPart'))
         const entry = this.add({ botId: chat.id, kind: 'user', data: { text: str('text'), status: 'sent', clientNonce: str('clientNonce'), ...(replyTo ? { replyTo } : {}) } })
         void this.converse(chat, str('text'), replyTo?.author)
         return { entry }
       }
       case 'markRead': {
+        // A thread's id: its row's dot goes, unless a card in it waits.
+        const owner = [...this.bots.values()].find((x) => x.work.some((t) => t.thread === str('botId') && t.dot && t.dot !== 'needsYou'))
+        if (owner) {
+          owner.work = owner.work.map((t) => (t.thread === str('botId') && t.dot !== 'needsYou' ? { ...t, dot: null } : t))
+          this.emitBot(owner)
+          return {}
+        }
         const bot = this.bots.get(str('botId'))
-        if (bot && bot.unread > 0) {
-          bot.unread = 0
+        const waiting = bot ? this.waitingCards(bot.id) : 0
+        if (bot && bot.unread > waiting) {
+          bot.unread = waiting
           this.emitBot(bot)
         }
         return {}
@@ -215,6 +261,8 @@ export class FakeHost {
         this.settle(id)
         return {}
       }
+      case 'newSession':
+        return {}
       case 'createBot':
       case 'updateBot':
         return { bot: this.saveBot(b as unknown as BotDraft | GroupDraft) }
@@ -269,9 +317,19 @@ export class FakeHost {
         return { configured: false, keyUrl: '' }
       case 'credentialStatus':
         return { provider: '', onePasswordConnected: false }
+      case 'setUsageShown':
+      case 'setUsageOrder':
+        return story.usage(Date.now())
       case 'setAnalytics':
         this.analytics = b.enabled === true
         return { enabled: this.analytics }
+      case 'setThreadKeepDays':
+        this.threadKeepDays = typeof b.days === 'number' ? b.days : 0
+        return { days: this.threadKeepDays }
+      case 'threadEntries':
+        return { entries: this.threadEntries.filter((e) => e.botId === str('threadId')) }
+      case 'olderThreads':
+        return { threads: [], more: false }
       case 'track':
         return {}
       default:
@@ -286,6 +344,8 @@ export class FakeHost {
     const allowed = !!option && option.kind.startsWith('allow')
     e.data = { ...e.data, status: optionId ? 'answered' : 'cancelled', selected: optionId ?? undefined }
     this.emitEntry(e)
+    const chat = this.bots.get(e.botId)
+    if (chat) this.emitBot(Object.assign(chat, { unread: Math.max(0, chat.unread - 1) }))
     const author = e.data.author ?? e.botId
     void (async () => {
       this.setStatus(author, 'working', allowed ? 'Editing src/pace.js' : 'Typing…', e.botId)
@@ -298,17 +358,26 @@ export class FakeHost {
 
   private saveBot(draft: BotDraft | GroupDraft) {
     const existing = draft.id ? this.bots.get(draft.id) : undefined
-    const bot = normalizeBot({
-      ...(existing ?? { createdAt: Date.now(), cwd: 'cwd' in draft ? draft.cwd || story.cwd : '' }),
-      ...(draft as Partial<Bot>),
-      id: existing?.id ?? crypto.randomUUID(),
-    })
+    const id = existing?.id ?? crypto.randomUUID()
+    const base = existing ?? { createdAt: Date.now(), ...('members' in draft ? { cwd: '' } : { ...home(id), worktreeMode: 'sideBySide' as const }) }
+    // A bot stays in its own folder: what it works on is in its projects.
+    // A draft without the field keeps the stored one; a new bot starts at the host's default.
+    const maxThreads = 'members' in draft ? undefined
+      : draft.maxThreads !== undefined ? draft.maxThreads
+      : existing ? wireMaxThreads(existing.maxThreads) : DEFAULT_THREADS
+    const slowNearLimit = 'members' in draft ? undefined : draft.slowNearLimit ?? existing?.slowNearLimit ?? true
+    const bot = normalizeBot({ ...base, ...(draft as Partial<Bot>), cwd: base.cwd, id, maxThreads, slowNearLimit })
     if (existing) Object.assign(existing, bot)
     const saved = existing ?? bot
     this.bots.set(saved.id, saved)
     this.emitBot(saved)
     return this.botJSON(saved)
   }
+}
+
+/** Bot `id`'s own folder, where it lives. */
+function home(id: string) {
+  return { cwd: `/Users/demo/.codync/bots/${id}/workspace`, managedWorkspace: true }
 }
 
 function fail(message: string): CallError {

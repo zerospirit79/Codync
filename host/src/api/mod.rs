@@ -11,8 +11,10 @@ mod folders;
 mod host;
 mod http;
 mod marketplace;
+mod mcp;
 mod network;
 mod remote;
+mod workflows;
 
 pub use events::{events_stream, term_events};
 pub use http::router;
@@ -85,8 +87,8 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         // Only signing in reads the vault; other computer tools work without a keyring.
         || (method == "computerCall" && b["name"] == "type_login")
         || method.starts_with("voice")
-        || method == "setVoiceKey"
-        || matches!(method, "agentAuth" | "agentAuthenticate" | "setAgentEnv")
+        || matches!(method, "setVoiceKey" | "setVoiceServer")
+        || matches!(method, "agentAuth" | "agentAuthenticate" | "setAgentEnv" | "setLoginProfileKeys")
     {
         market::vault::unlock(hub.clone()).await?;
     }
@@ -102,7 +104,15 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         ControlFlow::Break(v) => return Ok(v),
         ControlFlow::Continue(b) => b,
     };
+    let b = match mcp::call(hub, method, b)? {
+        ControlFlow::Break(v) => return Ok(v),
+        ControlFlow::Continue(b) => b,
+    };
     let b = match network::call(hub, method, b).await? {
+        ControlFlow::Break(v) => return Ok(v),
+        ControlFlow::Continue(b) => b,
+    };
+    let b = match workflows::call(hub, method, b).await? {
         ControlFlow::Break(v) => return Ok(v),
         ControlFlow::Continue(b) => b,
     };

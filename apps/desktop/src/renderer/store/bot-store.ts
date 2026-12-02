@@ -2,33 +2,39 @@ import {
   isWorking,
   needsInput,
   normalizeBot,
+  unseen,
   type Bot,
   type BotDraft,
   type DirListing,
   type Entry,
   type GroupDraft,
   type Hello,
+  type LoginProfile,
   type ReplyQuote,
   type ScreenState,
   type SharedFile,
   type Usage,
 } from '@shared/models'
+import { normalizePullRequest, type PullRequest } from '@shared/pull-request'
 import type { CallLine } from '@shared/calls'
+import { localEntryId } from '@shared/threads'
+import { pendingCards, type ThreadModel, type ThreadSetup } from '@shared/work'
+import type { Login } from '@shared/fallbacks'
 import type { HostClient } from '../client/host-client'
 import { readSharedFile } from '../../shared/files.ts'
+import { errorText } from '../lib/error-text'
+import { latestOnly } from '../lib/latest-only'
+import { trNow } from '../lib/tr-now.ts'
 import { prefs } from '../lib/prefs'
+import { noteActiveDay } from '../lib/use-kofi-ask'
+import { updatePayload } from './bot-draft'
 import { FileDownloads } from './file-downloads'
 import { BotSections } from './bot-sections'
+import { DevServerCommands } from './dev-servers'
 import { BotSync, sleep } from './bot-sync'
+import { filesToResend, type OutgoingFile } from './outgoing-files.ts'
 
 export { builtInBackendName, type Connection } from './bot-mirror'
-
-/** A file picked in the composer, sent with the next message. */
-export interface OutgoingFile {
-  id: string
-  name: string
-  data: Uint8Array
-}
 
 /** What a message carries besides its text; `replyTo` shows on the bubble until the computer's own quote replaces it. */
 export interface SendOptions {
@@ -40,10 +46,16 @@ export interface SendOptions {
   call?: string | null
 }
 
-/** Anything larger is refused by the computer. */
-export const MAX_FILE_SIZE = 100 * 1024 * 1024
+/** A thread, as the computer is asked about it: the bot and its task, never the thread's own id. */
+export interface ThreadRef {
+  botId: string
+  taskId: string
+}
 
 export const QUICK_REACTIONS = ['👍', '❤️', '😂', '🎉', '👀', '✅']
+
+/** How many older pages opening a task's card loads to find it, like the iPhone. */
+const CARD_PAGES = 5
 
 /**
  * One computer's mirror (bots, transcripts), kept by one events stream (catch-up since
@@ -52,6 +64,7 @@ export const QUICK_REACTIONS = ['👍', '❤️', '😂', '🎉', '👀', '✅']
 export class BotStore extends BotSync {
   readonly fileDownloads = new FileDownloads(() => this.changed())
   readonly sections = new BotSections(() => this.bots, () => this.changed(), (op, undo) => this.perform(op, true, undo))
+  readonly devServers = new DevServerCommands((op) => this.perform(op), (op) => this.withLink(op))
 
   override retire() { this.fileDownloads.retire(); super.retire() }
 
@@ -59,6 +72,14 @@ export class BotStore extends BotSync {
 
   /** The message sent from here last: its row in the queue scrolls into view (`QueuedMessages`). */
   lastSentNonce: string | null = null
+
+  /** A new MCP app's command, with the token shown only once: kept here, so leaving Computers while it's made never loses it. */
+  mcpCommand: string | null = null
+
+  setMcpCommand(command: string | null) {
+    this.mcpCommand = command
+    this.changed()
+  }
 
   send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null }: SendOptions = {}) {
     const trimmed = text.trim()
@@ -80,23 +101,15 @@ export class BotStore extends BotSync {
       try {
         // Safe to repeat: the computer skips a nonce it already has.
         const e = await this.withLink(async (client) => {
-          let ids: string[] | null = null
           const pending = this.outgoingFiles.get(nonce)
-          if (pending) {
-            ids = []
-            for (const file of pending) {
-              const id = crypto.randomUUID()
-              await client.upload(botId, id, file.name, file.data)
-              cacheAttachment(id, file.data)
-              ids.push(id)
-            }
-          }
-          return client.send(botId, trimmed, nonce, ids, pasted, replyTo?.id ?? null, call)
+          const ids = pending ? await uploadFiles(client, botId, pending) : null
+          return client.send(botId, trimmed, nonce, ids, pasted, replyTo, call)
         }, true)
         this.outgoingFiles.delete(nonce)
         this.upsert(e)
         this.changed()
         // Only once it arrived, so a resend counts once.
+        noteActiveDay()
         if (!call) prefs.promptsSent.set(prefs.promptsSent.get() + 1)
       } catch (error) {
         if (this.outgoingFiles.has(nonce)) this.lastError = `Couldn't send the files: ${error instanceof Error ? error.message : error}`
@@ -116,7 +129,8 @@ export class BotStore extends BotSync {
   }
 
   retry(entry: Entry) {
-    const files = (entry.data.clientNonce && this.outgoingFiles.get(entry.data.clientNonce)) || []
+    const files = filesToResend(entry, this.outgoingFiles)
+    if (!files) return this.setError(trNow("This message's files aren't on this device anymore. Delete it and attach them again."))
     const text = entry.data.text ?? ''
     if (!text && !files.length) return
     this.dropEntry(entry)
@@ -178,6 +192,11 @@ export class BotStore extends BotSync {
     this.perform((c) => c.call('switchBack', { botId }), true)
   }
 
+  /** The bot's agent starts over with a fresh context; the chat stays. */
+  newSession(botId: string) {
+    this.perform((c) => c.call('newSession', { botId }))
+  }
+
   /** A finished call's line, with the rest of its transcript; the chat then shows the call's messages behind it. */
   async endCall(botId: string, call: string, seconds: number, lines: CallLine[]) {
     try {
@@ -219,6 +238,163 @@ export class BotStore extends BotSync {
     const res = await (await this.ready()).call<{ enabled: boolean }>('setAnalytics', { enabled })
     if (this.hello) this.hello = { ...this.hello, analytics: res.enabled }
     this.changed()
+  }
+
+  /** Whether this computer starts a thread the user asks for themselves; false before hello or on older hosts. */
+  get startsThreads() {
+    return this.hello?.startThread === true
+  }
+
+  /** Threads may start without a bot here (`startThread` without `botId`). */
+  get startsThreadsWithoutBot() {
+    return this.hello?.threadsWithoutBot === true
+  }
+
+  /** A workflow can be built by talking to a thread here (`startThread` with `setup.workflow`). */
+  get buildsWorkflowsInThreads() {
+    return this.hello?.workflowThreads === true
+  }
+
+  /** A thread can be started on a login of its agent here (`startThread` with `setup.loginProfile`). */
+  get startsThreadsOnLogins() {
+    return this.hello?.threadLogins === true
+  }
+
+  /** A thread can start with files here (`startThread` with `attachments`). */
+  get startsThreadsWithFiles() {
+    return this.hello?.threadFiles === true
+  }
+
+  /** Bots have a list of projects and a worktree mode here; their `cwd` is always their own folder. */
+  get hasProjects() {
+    return this.hello?.projects === true
+  }
+
+  /** A new thread can name its place in a git project here (`startThread` with `setup.place`). */
+  get startsThreadsInPlace() {
+    return this.hello?.threadPlace === true
+  }
+
+  /** A bot's threads at once may be Unlimited here (`maxThreads` null). */
+  get unlimitedThreads() {
+    return this.hello?.unlimitedThreads === true
+  }
+
+  /** Bots have shared folders here, linked into each new worktree of a project. */
+  get fillsWorktrees() {
+    return this.hello?.worktreeFill === true
+  }
+
+  /** A thread without a bot sent no folder gets one of its own here (an older host: the home folder). */
+  get givesThreadsOwnFolders() {
+    return this.hello?.threadFolders === true
+  }
+
+  /** An existing thread's model can be switched here (`setThreadModel`; its work row names it). */
+  get switchesThreadModels() {
+    return this.hello?.threadModel === true
+  }
+
+  /** An existing thread's agent and login can be switched here too (`setThreadModel` with `backend`). */
+  get switchesThreadAgents() {
+    return this.hello?.threadAgent === true
+  }
+
+  /** A thread can be renamed here (`renameWork`). */
+  get renamesThreads() {
+    return this.hello?.renameThreads === true
+  }
+
+  /** A routine can name the folder its runs work in here (`saveRoutine` with `folder`). */
+  get routinesHaveFolders() {
+    return this.hello?.routineFolder === true
+  }
+
+  /** What the last thread without a bot started on here (agent, login, model, approvals), for the next one to start
+   *  on; null when there was none or it can't run now. A host before it doesn't know the call: the app's own default. */
+  lastPlainThread(): Promise<ThreadSetup | null> {
+    return this.ready().then((c) => c.call<{ setup: ThreadSetup | null }>('lastPlainThread', {})).then((r) => r.setup, () => null)
+  }
+
+  /** A thread the user starts with `botId` themselves (null: without a bot, on the agent `setup` names), opened by
+   *  `text`, its task on `setup` where that differs from the bot's: where its task is, the bot's (or the box's) id
+   *  and the task's. */
+  async startThread(botId: string | null, text: string, setup: ThreadSetup = {}, files: OutgoingFile[] = []): Promise<{ botId: string; taskId: string }> {
+    // Its files go to the bot first (without one, to the computer's box of threads without a bot).
+    const started = await this.withLink(async (c) => {
+      const attachments = files.length ? await uploadFiles(c, botId ?? '', files) : undefined
+      return c.call<{ botId: string; taskId: string }>('startThread', { ...(botId ? { botId } : {}), text: text.trim(), setup, ...(attachments ? { attachments } : {}) })
+    })
+    noteActiveDay()
+    return started
+  }
+
+  /** Whether a bot with a new message moves to the top of this computer's roster; undefined before hello or on older hosts. */
+  get autoOrder() {
+    return this.hello?.autoOrder
+  }
+
+  /** Shown at once, put back if the computer refuses. */
+  async setAutoOrder(enabled: boolean) {
+    this.showAutoOrder(enabled)
+    try {
+      await (await this.ready()).call('setAutoOrder', { enabled })
+    } catch (e) {
+      this.showAutoOrder(!enabled)
+      throw e
+    }
+  }
+
+  /** Days after a thread last ended that this computer deletes it (0: never); undefined before hello or on older hosts. */
+  get threadKeepDays() {
+    return this.hello?.threadKeepDays
+  }
+
+  /** Shown at once, put back if the computer refuses. */
+  async setThreadKeepDays(days: number) {
+    const before = this.hello?.threadKeepDays
+    this.showThreadKeepDays(days)
+    try {
+      const res = await (await this.ready()).call<{ days: number }>('setThreadKeepDays', { days })
+      this.showThreadKeepDays(res.days)
+    } catch (e) {
+      if (before !== undefined) this.showThreadKeepDays(before)
+      throw e
+    }
+  }
+
+  /** The Threads list's first page of older threads on this computer, once. */
+  loadFirstOlderThreads() {
+    if (!this.olderThreads.started) this.loadOlderThreads()
+  }
+
+  /** The Threads list's next page of older threads, as the list reaches its end. Only while connected to a host that
+   * lists them. */
+  loadOlderThreads() {
+    if (this.hello?.threadKeepDays === undefined || this.connection.kind !== 'online') return
+    this.olderThreads
+      .loadNext(async (before) => (await this.ready()).call('olderThreads', before === undefined ? {} : { before }))
+      .catch((e: unknown) => this.setError(errorText(e)))
+  }
+
+  /** The user's name for this computer, empty for its hostname (a cloud computer is named in Codync Cloud). */
+  async setComputerName(name: string) {
+    try {
+      const res = await (await this.ready()).call<{ name: string }>('setComputerName', { name })
+      this.setHostName(res.name)
+    } catch (e) {
+      this.setError(errorText(e))
+    }
+  }
+
+  /** Deletes the credentials saved on this computer, for one whose key is gone; agents' own sign-ins stay. */
+  async resetCredentials() {
+    try {
+      const res = await (await this.ready()).call<{ backends: Hello['backends'] }>('resetCredentials', {}, 60_000)
+      this.showBackends(res.backends)
+    } catch (e) {
+      this.setError(errorText(e))
+    }
   }
 
   /** Toggles the user's reaction; shown at once, then replaced by the host's copy. */
@@ -265,19 +441,87 @@ export class BotStore extends BotSync {
     })
   }
 
-  /** Has a queued message handled now (`steer`): the computer's update takes it out of the queue. */
-  steer(entry: Entry) {
-    this.answer(entry, 'steer', (c) => c.call('steer', { botId: entry.botId, entryId: entry.id }))
+  /** Presses one of a choice card's options (`request_decision`): the choice is the bot's answer and the user's
+   *  next message, both from the computer. */
+  decide(entry: Entry, option: string) {
+    this.answer(entry, option, async (c) => {
+      await c.call('respondDecision', { entryId: entry.id, option })
+      // The card's own update follows on the events stream; hold the spinner until then.
+      await sleep(2000)
+    })
+  }
+
+  /** Has a queued message handled now (`steer`): the computer's update takes it out of the queue. One in a
+   *  `thread` is named by its bot and task, never by its own id. */
+  steer(entry: Entry, thread?: ThreadRef) {
+    this.answer(entry, 'steer', (c) => c.call('steer', { botId: thread?.botId ?? entry.botId, taskId: thread?.taskId, entryId: entry.id }))
   }
 
   /** Takes back a queued message (`unqueue`): gone at once, back if the computer refuses. */
-  unqueue(entry: Entry) {
+  unqueue(entry: Entry, thread?: ThreadRef) {
     const show = (e: Entry) => {
-      this.upsert(e)
+      if (thread) this.mergeThread(entry.botId, [e])
+      else this.upsert(e)
       this.changed()
     }
     show({ ...entry, data: { ...entry.data, status: 'cancelled', removed: true } })
-    this.perform((c) => c.call('unqueue', { botId: entry.botId, entryId: entry.id }), true, () => show(entry))
+    this.perform((c) => c.call('unqueue', { botId: thread?.botId ?? entry.botId, taskId: thread?.taskId, entryId: entry.id }), true, () => show(entry))
+  }
+
+  /**
+   * Writes to the thread of the bot's task (`send` with `taskId`): the message shows in the thread's transcript at
+   * once, and the computer's own entry replaces it (queued while the thread's turn runs; the first one to an ended
+   * task reopens it). A refusal leaves it as failed and says why. `nonce` again sends the same message once more.
+   */
+  sendToThread(thread: ThreadRef, threadId: string, text: string, { files = [], nonce = crypto.randomUUID() }: { files?: OutgoingFile[]; nonce?: string } = {}) {
+    const trimmed = text.trim()
+    if ((!trimmed && !files.length) || this.retired) return
+    const show = (e: Entry) => {
+      this.mergeThread(threadId, [e])
+      this.changed()
+    }
+    const data: Entry['data'] = { text: trimmed, status: 'sending', clientNonce: nonce }
+    if (files.length) {
+      data.attachments = files.map((f) => ({ id: f.id, name: f.name, size: f.data.length }))
+      this.outgoingFiles.set(nonce, files)
+    }
+    const local: Entry = {
+      id: localEntryId(nonce), seq: Number.MAX_SAFE_INTEGER, botId: threadId, rev: 0, kind: 'user',
+      turn: 0, data, createdAt: Date.now(), updatedAt: 0,
+    }
+    show(local)
+    // Safe to repeat: the computer answers a nonce it already has with the same entry.
+    void this.withLink(async (c) => {
+      const pending = this.outgoingFiles.get(nonce)
+      const attachments = pending ? await uploadFiles(c, thread.botId, pending, thread.taskId) : undefined
+      return c.call<{ entry: Entry }>('send', { ...thread, text: trimmed, clientNonce: nonce, ...(attachments ? { attachments } : {}) })
+    }, true).then(
+      (res) => {
+        noteActiveDay()
+        this.outgoingFiles.delete(nonce)
+        show({ ...res.entry, data: res.entry.data ?? {} })
+      },
+      (error: unknown) => {
+        this.lastError = errorText(error)
+        // Unless the computer's copy came in on the events stream after all.
+        if (this.threadEntriesOf(threadId).some((e) => e.id === local.id)) show({ ...local, data: { ...local.data, status: 'failed' } })
+        else this.changed()
+      },
+    )
+  }
+
+  /** Resend on a message that never reached the thread: the same nonce, with its files while this app still holds them. */
+  resendToThread(thread: ThreadRef, entry: Entry) {
+    const files = filesToResend(entry, this.outgoingFiles)
+    if (!files) return this.setError(trNow("This message's files aren't on this device anymore. Delete it and attach them again."))
+    this.sendToThread(thread, entry.botId, entry.data.text ?? '', { files, nonce: entry.data.clientNonce })
+  }
+
+  /** Takes a message that never reached the thread out of its transcript. */
+  discardFromThread(entry: Entry) {
+    if (entry.data.clientNonce) this.outgoingFiles.delete(entry.data.clientNonce)
+    this.mergeThread(entry.botId, [{ ...entry, data: { ...entry.data, removed: true } }])
+    this.changed()
   }
 
   /** Saves the user's version of a handoff that hasn't been sent; whether it did. */
@@ -303,11 +547,16 @@ export class BotStore extends BotSync {
     if (runId) this.answer(entry, 'retry', (c) => c.call('retryRoutineRun', { botId: entry.botId, runId }))
   }
 
-  /** The roster's "Mark as read". */
+  /** Continue on a chain stopped at its handoff limit: the bot gets "Continue" from the user; the notice's update drops the button. */
+  continueChain(entry: Entry) {
+    this.answer(entry, 'continue', (c) => c.call('continueChain', { entryId: entry.id }))
+  }
+
+  /** The roster's "Mark as read": cards still waiting on the user stay counted until they're answered. */
   markAllRead(botId: string) {
     const bot = this.bots.get(botId)
-    if (!bot || bot.unread <= 0) return
-    this.bots.set(botId, { ...bot, unread: 0 })
+    if (!bot || unseen(bot) <= 0) return
+    this.bots.set(botId, { ...bot, unread: bot.waiting, dot: bot.waiting > 0 ? 'needsYou' : null })
     this.changed()
     this.perform((c) => c.call('markRead', { botId }), true)
   }
@@ -409,6 +658,71 @@ export class BotStore extends BotSync {
     return (await (await this.ready()).call<{ entries: Entry[] }>('callEntries', { botId, callId: call })).entries
   }
 
+  /** A thread's transcript, from the computer; it also goes into the watched thread's (`threadEntriesOf`). */
+  async loadThread(botId: string, threadId: string): Promise<Entry[]> {
+    const res = await (await this.ready()).call<{ entries: Entry[] }>('threadEntries', { botId, threadId })
+    const entries = res.entries.map((e) => ({ ...e, data: e.data ?? {} }))
+    this.mergeThread(threadId, entries)
+    this.changed()
+    return entries
+  }
+
+  /** Stops one working task of the bot's box, or all of them without `taskId`. */
+  stopWork(botId: string, taskId?: string) {
+    this.perform((c) => c.call('stopWork', taskId ? { botId, taskId } : { botId }))
+  }
+
+  /** Switches one task's model and its settings, and with `login` its agent and login (the bot's own setup stays): a
+   *  running thread restarts its agent on it after the current turn, keeping the conversation (another agent hears a
+   *  recap of it; another login of the same one reopens its session where it can). */
+  setThreadModel(botId: string, taskId: string, model: ThreadModel, login?: Login): Promise<boolean> {
+    const agent = login ? { backend: login.backend, loginProfile: login.loginProfile ?? null } : {}
+    // One thread's saves reach the host in the order picked: a model picked right after an agent goes after it.
+    const key = `${botId}/${taskId}`
+    const saved = (this.threadSaves.get(key) ?? Promise.resolve(true))
+      .then(() => this.perform((c) => c.call('setThreadModel', { botId, taskId, model, ...agent })))
+    this.threadSaves.set(key, saved)
+    return saved
+  }
+
+  /** The save of each thread's model sent last (`botId/taskId`), which the next one waits for. */
+  private threadSaves = new Map<string, Promise<boolean>>()
+
+  /** Moves a waiting task to the front of the box. */
+  workFirst(botId: string, taskId: string) {
+    this.perform((c) => c.call('workFirst', { botId, taskId }))
+  }
+
+  /** A task the usage guard holds (`waitsForUsage`) starts now beside what runs, or waits first for a seat; nothing
+   * gives way to it. */
+  workStartAnyway(botId: string, taskId: string) {
+    this.perform((c) => c.call('workStartAnyway', { botId, taskId }))
+  }
+
+  /** Starts a waiting task now: the working task `insteadOf` gives way and starts again later (none: the host picks
+   * the one that started last). */
+  workCutIn(botId: string, taskId: string, insteadOf?: string) {
+    this.perform((c) => c.call('workCutIn', insteadOf ? { botId, taskId, insteadOf } : { botId, taskId }))
+  }
+
+  /** Takes a waiting task, or one that ended, out of the box. */
+  dropWork(botId: string, taskId: string) {
+    // An older thread leaves the list at once; it comes back if the computer refuses.
+    this.perform((c) => c.call('dropWork', { botId, taskId }), false, this.olderThreads.drop(botId, taskId))
+  }
+
+  /** Names a task anew; sync brings a recent row with it, and an older thread's is named here once the computer saved it. */
+  renameWork(botId: string, taskId: string, title: string) {
+    void this.perform((c) => c.call('renameWork', { botId, taskId, title })).then((saved) => {
+      if (saved) this.olderThreads.retitle(botId, taskId, title)
+    })
+  }
+
+  /** Puts a stopped or failed task back in the box, last. */
+  retryWork(botId: string, taskId: string) {
+    this.perform((c) => c.call('retryWork', { botId, taskId }))
+  }
+
   /** The history between a bot and one peer. Never upserted: old notices would break `loadOlder`'s paging. */
   async botConversation(botId: string, peerId: string): Promise<Entry[]> {
     return (await this.ready()).botConversation(botId, peerId)
@@ -433,13 +747,58 @@ export class BotStore extends BotSync {
     return bot
   }
 
+  /** Shows the agent list a call answered with. */
+  private showBackends(backends: Hello['backends']) {
+    if (!this.hello) return
+    this.hello = { ...this.hello, backends }
+    this.changed()
+  }
+
+  protected override setupFinished() {
+    void this.refreshBackends()
+  }
+
   async refreshBackends() {
     if (!this.client || !this.hello) return
     try {
-      const res = await this.client.call<{ backends: Hello['backends'] }>('refreshBackends', {}, 60_000)
-      this.hello = { ...this.hello, backends: res.backends }
-      this.changed()
+      this.showBackends((await this.client.call<{ backends: Hello['backends'] }>('refreshBackends', {}, 60_000)).backends)
     } catch {}
+  }
+
+  /** A new login profile for agent `backend`. An `account` one is signed out (a `login` setup with it signs it in); an `apiKey` one has no key yet. */
+  async addLoginProfile(backend: string, kind: LoginProfile['kind']) {
+    const added = await (await this.ready()).call<{ loginProfile: LoginProfile; backends: Hello['backends'] }>('addLoginProfile', { backend, kind })
+    this.showBackends(added.backends)
+    return added.loginProfile.id
+  }
+
+  /** Asks the login profile's agent whether it's signed in, and as whom. */
+  async checkLoginProfile(backend: string, loginProfile: string) {
+    this.showBackends((await (await this.ready()).call<{ backends: Hello['backends'] }>('agentAuth', { backend, loginProfile }, 60_000)).backends)
+  }
+
+  /** Has the login profile's agent sign it in itself, in a browser on the computer; answers once that's done. */
+  async signInLoginProfile(backend: string, loginProfile: string) {
+    this.showBackends((await (await this.ready()).call<{ backends: Hello['backends'] }>('agentAuthenticate', { backend, loginProfile }, 660_000)).backends)
+  }
+
+  /** Names a login profile, or with `null` the default one; an empty name clears it. */
+  async renameLoginProfile(backend: string, loginProfile: string | null, name: string) {
+    this.showBackends((await (await this.ready()).call<{ backends: Hello['backends'] }>('renameLoginProfile', { backend, loginProfile: loginProfile ?? undefined, name })).backends)
+  }
+
+  async removeLoginProfile(loginProfile: string) {
+    this.showBackends((await (await this.ready()).call<{ backends: Hello['backends'] }>('removeLoginProfile', { loginProfile }, 60_000)).backends)
+  }
+
+  /** An API key profile's variables: `vars` as typed (an empty value removes one), and `imported` names whose values the host reads from the login shell now. */
+  async setLoginProfileKeys(loginProfile: string, vars: Record<string, string>, imported: string[] = []) {
+    this.showBackends((await (await this.ready()).call<{ backends: Hello['backends'] }>('setLoginProfileKeys', { loginProfile, vars, import: imported }, 60_000)).backends)
+  }
+
+  /** The names (never the values) of the login shell's variables, which a login profile can import. */
+  async loginShellVariables() {
+    return (await (await this.ready()).call<{ names: string[] }>('loginShellVariables', {}, 60_000)).names
   }
 
   async selectWorkspace(path: string) {
@@ -450,6 +809,18 @@ export class BotStore extends BotSync {
     return (await this.ready()).call<DirListing>('listDirs', { path })
   }
 
+  /** Whether this computer lists one agent's limits. */
+  async setUsageShown(id: string, shown: boolean) {
+    this.usage = await (await this.ready()).call<Usage>('setUsageShown', { id, shown })
+    this.changed()
+  }
+
+  /** The order this computer lists its agents in. */
+  setUsageOrder = latestOnly(async (ids: string[]) => {
+    this.usage = await (await this.ready()).call<Usage>('setUsageOrder', { ids })
+    this.changed()
+  })
+
   async refreshUsage() {
     if (this.retired || !this.client) return
     try {
@@ -459,7 +830,8 @@ export class BotStore extends BotSync {
   }
 
   async loadOlder(botId: string) {
-    if (!this.client || this.historyComplete.has(botId)) return
+    // Held while everything is fetched again, like `canLoadOlder`.
+    if (!this.client || this.refetched || this.historyComplete.has(botId)) return
     const first = this.allEntries(botId).find((e) => e.seq > 0 && e.seq !== Number.MAX_SAFE_INTEGER)?.seq ?? Number.MAX_SAFE_INTEGER
     try {
       const older = await this.client.history(botId, first, 100)
@@ -469,24 +841,46 @@ export class BotStore extends BotSync {
     } catch {}
   }
 
+  /** Asks the host to look a shown thread's pull request up again: it comes in the bot's `work[].pr` and in the
+   * answer, which an older thread (past `work`) shows. Undefined when there is no answer: offline, or a host from
+   * before pull requests, which doesn't know the call. */
+  async refreshThreadPr(botId: string, threadId: string): Promise<PullRequest | null | undefined> {
+    if (this.retired || this.isOffline) return undefined
+    const answer = await this.withLink((c) => c.call<{ pr?: unknown }>('refreshThreadPr', { botId, threadId })).catch(() => undefined)
+    return answer && normalizePullRequest(answer.pr)
+  }
+
+  /** The card waiting in the bot's chat for task `taskId` (`pendingCards`: the one its row reads), older pages loaded
+   * until it is there (`CARD_PAGES` at most). */
+  async cardOf(botId: string, taskId: string): Promise<Entry | undefined> {
+    let found = pendingCards(this.allEntries(botId)).get(taskId)
+    for (let page = 0; !found && page < CARD_PAGES && this.canLoadOlder(botId); page++) {
+      await this.loadOlder(botId)
+      found = pendingCards(this.allEntries(botId)).get(taskId)
+    }
+    return found
+  }
+
   setSelection(id: string | null) {
     this.selection = id
     this.changed()
   }
 }
 
-/** A full editor update must explicitly clear a previous model override. */
-function updatePayload(bot: Bot): BotDraft {
-  return {
-    id: bot.id, name: bot.name, description: bot.description, avatarColor: bot.avatarColor, avatarShape: bot.avatarShape,
-    backend: bot.backend, command: bot.command ?? null, cwd: bot.managedWorkspace ? '' : bot.cwd, permission: bot.permission,
-    model: bot.model ?? null, pinned: bot.pinned, hidden: bot.hidden, notify: bot.notify ?? null,
-    connectors: bot.connectors, skills: bot.skills, computer: bot.computer, fastMode: bot.fastMode,
-  }
-}
-
 // ponytail: in-memory attachment cache; a disk cache (main process) if relaunches refetching hurts.
 const attachmentCache = new Map<string, Uint8Array>()
+/** Uploads `files` for one message (to the thread of `taskId` when given), each cached as sent; their upload ids. */
+async function uploadFiles(client: HostClient, botId: string, files: OutgoingFile[], taskId?: string): Promise<string[]> {
+  const ids: string[] = []
+  for (const file of files) {
+    const id = crypto.randomUUID()
+    await client.upload(botId, id, file.name, file.data, taskId)
+    cacheAttachment(id, file.data)
+    ids.push(id)
+  }
+  return ids
+}
+
 function cacheAttachment(id: string, data: Uint8Array) {
   attachmentCache.set(id, data)
 }

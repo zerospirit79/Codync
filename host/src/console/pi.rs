@@ -517,7 +517,7 @@ pub fn action(task: &str, action: &str, phase: Option<&str>, session: Option<&st
 }
 
 fn run_script(name: &str, args: &[&str]) -> Result<String> {
-    let path = crate::agent::backends::which(name).or_else(|| crate::service::home().join(".local/bin").join(name).is_file().then(|| crate::service::home().join(".local/bin").join(name))).with_context(|| format!("{name} isn't installed on this computer"))?;
+    let path = codync_agent::backends::which(name).or_else(|| crate::service::home().join(".local/bin").join(name).is_file().then(|| crate::service::home().join(".local/bin").join(name))).with_context(|| format!("{name} isn't installed on this computer"))?;
     let output = std::process::Command::new(path).args(args).output().with_context(|| format!("running {name}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     if !output.status.success() {

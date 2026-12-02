@@ -3,7 +3,7 @@ import Testing
 @testable import CodyncKit
 
 @MainActor
-@Test func analyticsIsOnByDefaultAndIdentifiesAccountsOnce() throws {
+@Test func analyticsIsOnByDefaultAndIdentifiesOnlyTheFirstAccount() throws {
     let defaults = try #require(UserDefaults(suiteName: "AnalyticsTests-\(UUID())"))
     let analytics = Analytics(defaults: defaults) { _ in false }
 
@@ -39,6 +39,12 @@ import Testing
     #expect(identify.properties["$anon_distinct_id"] == .string(anon.distinct_id))
     #expect(analytics.pending[2].properties["$process_person_profile"] == .bool(true))
 
+    // Another account on this phone: the install ID already joined the first, so no second $identify.
+    analytics.userID = { "user_2" }
+    analytics.capture(.signedIn(.apple))
+    #expect(analytics.pending.last?.distinct_id == "user_2")
+    #expect(analytics.pending.filter { $0.event == "$identify" }.count == 1)
+
     // The computer key matches the host's (host/src/analytics.rs `computer_tag_matches_the_iphone`).
     #expect(Analytics.computerTag("AAECAwQFBgcICQoLDA0ODw") == "2d6878bee20aba04")
 
@@ -60,17 +66,64 @@ import Testing
     #expect(try json(.settingChanged(.liveActivities, on: true)) == #"{"on":true,"setting":"live_activities"}"#)
     // Multi-word values are snake_case, as in the catalog.
     #expect(try json(.signInFailed(.google, reason: .cancelled)) == #"{"provider":"google","reason":"cancelled"}"#)
+    #expect(try json(.addToAccountFailed(.declined)) == #"{"reason":"declined"}"#)
     #expect(try json(.screenViewed(.botDetails)) == #"{"screen":"bot_details"}"#)
+    #expect(try json(.imagePreviewAction(.zoom, from: .viewer)) == #"{"action":"zoom","from":"viewer","outcome":"done"}"#)
+    #expect(try json(.imagePreviewAction(.copyName, from: .menu)) == #"{"action":"copy_name","from":"menu","outcome":"done"}"#)
+    // A failure names a bounded category, never the picture.
+    #expect(try json(.imagePreviewAction(.copyImage, from: .menu, outcome: .failed(.convert)))
+        == #"{"action":"copy_image","error":"convert","from":"menu","outcome":"failed"}"#)
+    #expect(try json(.imagePreviewAction(.download, from: .viewer, outcome: .failed(.transfer)))
+        == #"{"action":"download","error":"transfer","from":"viewer","outcome":"failed"}"#)
+    #expect(try json(.imagePreviewAction(.copyImage, from: .viewer, outcome: .failed(.unavailable)))
+        == #"{"action":"copy_image","error":"unavailable","from":"viewer","outcome":"failed"}"#)
+    #expect(try json(.imagePreviewAction(.copyImage, from: .viewer, outcome: .failed(.clipboard)))
+        == #"{"action":"copy_image","error":"clipboard","from":"viewer","outcome":"failed"}"#)
+    #expect(try json(.composerFilesPasted(.field, files: 1)) == #"{"files":1,"from":"field","outcome":"attached"}"#)
+    #expect(try json(.composerFilesPasted(.menu, files: 0, failure: .unreadable))
+        == #"{"error":"unreadable","files":0,"from":"menu","outcome":"failed"}"#)
+    #expect(try json(.composerFilesPasted(.field, files: 0, failure: .tooLarge))
+        == #"{"error":"too_large","files":0,"from":"field","outcome":"failed"}"#)
+    #expect(AnalyticsEvent.composerFilesPasted(.field, files: 1).name == "composer_files_pasted")
+    #expect(try json(.imagePreviewOpened) == "{}")
+    #expect(AnalyticsEvent.imagePreviewOpened.name == "image_preview_opened")
+    #expect(AnalyticsEvent.imagePreviewAction(.zoom, from: .viewer).name == "image_preview_action")
     #expect(try json(.voiceCallStarted(.onDevice)) == #"{"engine":"on_device"}"#)
     #expect(try json(.voiceCallQuality(.gemini, readyMs: 1200, reconnects: 1, stuck: .none, failure: .connection))
         == #"{"engine":"gemini","failure":"connection","ready_ms":1200,"reconnects":1,"stuck":"none"}"#)
     // An engine that was never ready leaves `ready_ms` out.
     #expect(try json(.voiceCallQuality(.onDevice, readyMs: nil, reconnects: 0, stuck: .connecting, failure: .none))
         == #"{"engine":"on_device","failure":"none","reconnects":0,"stuck":"connecting"}"#)
+    // Google Search adds whether it was on and how many answers used it, never the query.
+    #expect(try json(.voiceCallQuality(.gemini, readyMs: 900, reconnects: 0, stuck: .none, failure: .none, searches: 2))
+        == #"{"engine":"gemini","failure":"none","google_search":true,"ready_ms":900,"reconnects":0,"searches":2,"stuck":"none"}"#)
     #expect(try json(.linkOpened(.installCommand)) == #"{"link":"install_command"}"#)
     #expect(try json(.linkOpened(.installLink)) == #"{"link":"install_link"}"#)
     #expect(try json(.onboardingStepViewed(.choose)) == #"{"step":"choose"}"#)
+    #expect(try json(.onboardingStepViewed(.cloud)) == #"{"step":"cloud"}"#)
+    #expect(try json(.onboardingCompleted(via: .cloud)) == #"{"via":"cloud"}"#)
     #expect(try json(.signedOutPairingsMoved(computers: 2, keys: .rescan)) == #"{"computers":2,"keys":"rescan"}"#)
+    #expect(try json(.cloudKeySaved(.refused, provider: "instabox")) == #"{"outcome":"refused","provider":"instabox"}"#)
+    #expect(try json(.cloudOfferOpened(provider: "instabox")) == #"{"provider":"instabox"}"#)
+    #expect(try json(.cloudComputerCreated(.created, provider: "boat")) == #"{"outcome":"created","provider":"boat"}"#)
+    #expect(AnalyticsEvent.cloudComputerCreated(.failed, provider: "boat").name == "cloud_computer_created")
+    // Refused: the cloud said what to fix (at the limit, no key, or the provider turned the key down).
+    #expect(AnalyticsEvent.CloudCreateOutcome(CloudError(status: 409, code: "conflict")) == .refused)
+    #expect(AnalyticsEvent.CloudCreateOutcome(CloudError(status: 422, code: "keyRefused")) == .refused)
+    #expect(AnalyticsEvent.CloudCreateOutcome(CloudError(status: 503, code: "providerUnavailable")) == .failed)
+    #expect(AnalyticsEvent.CloudCreateOutcome(URLError(.timedOut)) == .failed)
+    #expect(try json(.cloudComputerRenamed(.renamed)) == #"{"outcome":"renamed"}"#)
+    #expect(AnalyticsEvent.cloudComputerRenamed(.failed).name == "cloud_computer_renamed")
+    #expect(try json(.cloudComputerDeleted(.deleted, provider: "boat")) == #"{"outcome":"deleted","provider":"boat"}"#)
+    #expect(AnalyticsEvent.cloudComputerDeleted(.failed, provider: "boat").name == "cloud_computer_deleted")
+    #expect(try json(.cloudSnapshotsDeleted(.failed, provider: "instabox")) == #"{"outcome":"failed","provider":"instabox"}"#)
+    #expect(AnalyticsEvent.cloudSnapshotsDeleted(.deleted, provider: "boat").name == "cloud_snapshots_deleted")
+    #expect(try json(.cloudKeyRemoved(.removed, provider: "boat")) == #"{"outcome":"removed","provider":"boat"}"#)
+    #expect(AnalyticsEvent.cloudKeyRemoved(.failed, provider: "boat").name == "cloud_key_removed")
+    #expect(AnalyticsEvent.CloudDeleteOutcome(CloudError(status: 409, code: "conflict")) == .refused)
+    #expect(AnalyticsEvent.CloudDeleteOutcome(CloudError(status: 503, code: "providerUnavailable")) == .failed)
+    #expect(AnalyticsEvent.CloudRemoveOutcome(CloudError(status: 409, code: "conflict")) == .refused)
+    #expect(AnalyticsEvent.CloudRemoveOutcome(URLError(.timedOut)) == .failed)
     #expect(AnalyticsEvent.notificationOpened(.needsInput).name == "notification_opened")
     #expect(AnalyticsEvent.NotificationKind(category: "needsInput") == .needsInput)
     #expect(AnalyticsEvent.NotificationKind(category: "other") == nil)
@@ -128,6 +181,23 @@ import Testing
     let unknown = CrashReports.properties(callStack: Data("{}".utf8), exceptionType: 99, signal: nil, appVersion: "1")
     let encoded = String(decoding: try JSONEncoder().encode(unknown), as: UTF8.self)
     #expect(encoded.contains(#""type":"Crash""#) && encoded.contains(#""frames":[]"#) && unknown["$debug_images"] == nil)
+    // A crash without frames says why, in the payload's key names only.
+    #expect(unknown["stack_problem"] == .string("no callStacks"))
+    #expect(p["stack_problem"] == nil)
+    let broken = CrashReports.stack(Data(#"{"callStacks":[{"callStackRootFrames":[{"subFrames":"secret"}]}]}"#.utf8))
+    #expect(broken.frames.isEmpty)
+    #expect(broken.problem == "unreadable: callStacks.0.callStackRootFrames.0.subFrames: type mismatch")
+    // An attributed thread with no frames falls back to one that has them, and says so.
+    let empty = CrashReports.stack(Data(#"{"callStacks":[{"threadAttributed":true,"callStackRootFrames":[]},{"callStackRootFrames":[\#(frame("Codync", 7))]}]}"#.utf8))
+    #expect(empty.frames.count == 1)
+    #expect(empty.problem == "attributed thread has no frames")
+    let none = CrashReports.stack(Data(#"{"callStacks":[{"threadAttributed":true}]}"#.utf8))
+    #expect(none.frames.isEmpty && none.problem == "no frames")
+    // An address written as a float still counts.
+    let float = CrashReports.stack(Data(#"{"callStacks":[{"callStackRootFrames":[{"binaryName":"Codync","address":4370464775.0,"offsetIntoBinaryTextSegment":7.0}]}]}"#.utf8))
+    #expect(float.frames == [.object(["platform": .string("apple"), "function": .string("Codync + 7"), "module": .string("Codync"),
+                                      "in_app": .bool(true), "instruction_addr": .string("0x104800007"), "image_addr": .string("0x104800000")])])
+    #expect(float.problem == nil)
 
     // A runaway stack keeps the 200 frames nearest the crash, all in one binary.
     var deep = frame("Codync", 0)

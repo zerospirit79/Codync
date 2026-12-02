@@ -98,13 +98,27 @@ impl App {
                 e.data["connectionRequest"]["status"] == "pending" && self.pick.as_ref().is_none_or(|id| *id == e.id)
             })
             .cloned();
+        self.open_connection_of(entry.as_ref());
+    }
+
+    /// `C` on a pending connection request `entry`: its agent's sign-in, or its setup form.
+    pub(in crate::tui) fn open_connection_of(&mut self, entry: Option<&Entry>) {
         if let Some(entry) = entry {
             let request = &entry.data["connectionRequest"];
             if request["kind"] == "agent" {
+                let backend = request["backend"].as_str().unwrap_or_default();
                 // The host completes the request and resends the messages once a check finds it signed in.
-                self.open_agent(request["backend"].as_str().unwrap_or_default(), true);
+                match request["loginProfile"].as_str() {
+                    // The login that refused is the bot's login profile: its sign-in (an API key's key form) opens over
+                    // the agent's sheet.
+                    Some(login_profile) => {
+                        self.open_agent(backend, false);
+                        self.sign_in_login_profile(backend, login_profile);
+                    }
+                    None => self.open_agent(backend, true),
+                }
             } else {
-                self.overlays.push(Overlay::Fields(Box::new(fields(&entry))));
+                self.overlays.push(Overlay::Fields(Box::new(fields(entry))));
             }
         } else {
             self.flash("No pending connection request here");
@@ -289,6 +303,7 @@ impl App {
 mod tests {
     use super::super::app::Kind;
     use super::*;
+    use crate::LockExt;
     async fn fixture() -> (
         App,
         tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>,
@@ -301,7 +316,7 @@ mod tests {
         let router = Router::new().route("/api/{method}", post(move |Path(method): Path<String>, Json(body): Json<Value>| {
             let received = received.clone();
             async move {
-                received.lock().unwrap().push(json!({"method":method,"body":body}));
+                received.locked().push(json!({"method":method,"body":body}));
                 Json(match method.as_str() {
                     "connectorInfo" => json!({"name":"fixture","options":[{"id":"local","inputs":[{"name":"key","secret":true,"required":true}]}]}),
                     "installConnector" => json!({"connector":{"id":"connector","auth":"signedOut"}}),
@@ -310,6 +325,7 @@ mod tests {
                     }
                     "composioConnect" => json!({"status":"needsFields","mode":"apiKey","fields":[{"name":"token","label":"Token","secret":true}]}),
                     "composioConnectFields" => json!({"status":"active"}),
+                    "loginShellVariables" => json!({"names":["HOME","OPENAI_API_KEY"]}),
                     _ => json!({}),
                 })
             }
@@ -357,12 +373,12 @@ mod tests {
         reply(&mut app, &mut rx).await;
         assert!(app.overlays.is_empty());
         assert_eq!(
-            calls.lock().unwrap()[0]["body"],
+            calls.locked()[0]["body"],
             json!({"entryId":"request","username":"name","value":" secret with spaces "})
         );
         open(&mut app, &json!({"kind":"secret","status":"pending"}));
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.locked().len(), 1);
         server.abort();
     }
 
@@ -385,7 +401,7 @@ mod tests {
         assert!(f.note.contains("ABCD-1234") && f.note.contains("https://github.com/login/device"), "{}", f.note);
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         reply(&mut app, &mut rx).await;
-        let calls = calls.lock().unwrap();
+        let calls = calls.locked();
         let methods: Vec<_> = calls.iter().map(|c| c["method"].as_str().unwrap()).collect();
         assert_eq!(methods, ["connectorInfo", "installConnector", "connectorSignIn", "connectorRequestFinish"]);
         assert_eq!(calls[1]["body"]["inputs"]["key"], "fixture-key");
@@ -409,7 +425,7 @@ mod tests {
         reply(&mut app, &mut rx).await;
         reply(&mut app, &mut rx).await;
         assert!(app.overlays.is_empty());
-        assert_eq!(calls.lock().unwrap()[2]["body"]["connectorId"], "composio-fixture");
+        assert_eq!(calls.locked()[2]["body"]["connectorId"], "composio-fixture");
         server.abort();
     }
 
@@ -433,7 +449,95 @@ mod tests {
         let Some(Overlay::Agent(a)) = app.overlays.last() else { panic!("agent sheet") };
         assert_eq!((a.backend.as_str(), a.busy), ("claude", true));
         reply(&mut app, &mut rx).await;
-        assert_eq!(calls.lock().unwrap()[0], json!({"method":"agentAuth","body":{"backend":"claude"}}));
+        assert_eq!(calls.locked()[0], json!({"method":"agentAuth","body":{"backend":"claude"}}));
+
+        // A request of a bot on a login profile this app hasn't heard of opens no sign-in: its kind isn't known, and
+        // an API key's variables never go to a terminal.
+        app.overlays.clear();
+        let entry = app.entries.get_mut("bot").and_then(|lane| lane.get_mut(&1)).expect("the card");
+        entry.data["connectionRequest"]["loginProfile"] = "a1".into();
+        app.open_connection();
+        assert!(matches!(app.overlays.last(), Some(Overlay::Agent(a)) if !a.busy), "no check of the own login");
+        reply(&mut app, &mut rx).await;
+        let sign_in = || calls.locked().iter().find(|call| call["method"] == "agentSetup").cloned();
+        assert_eq!(calls.locked()[1]["method"], "refreshBackends");
+        assert_eq!(sign_in(), None);
+
+        // Once it knows the account login profile, the request signs that one in, not the computer's own login.
+        app.overlays.clear();
+        let profiles = json!([{"id":"a1","kind":"account","signedIn":false}]);
+        app.backends =
+            vec![json!({"id":"claude","signedIn":true,"loginProfileSignIn":"terminal","loginProfiles":profiles})];
+        app.open_connection();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(call) = sign_in() {
+                    return call;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(asked.await.expect("the sign-in terminal is asked for")["body"]["loginProfile"], "a1");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_api_key_sign_in_request_opens_its_key_form_which_saves_removes_and_imports() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, mut rx, calls, server) = fixture().await;
+        let profiles = json!([{"id":"k1","kind":"apiKey","name":null,"signedIn":true,"vars":["OPENAI_API_KEY"]}]);
+        app.backends = vec![json!({"id":"codex","installed":true,"signedIn":true,"loginProfiles":profiles})];
+        let request = json!({"kind":"agent","status":"pending","backend":"codex","loginProfile":"k1"});
+        let card = Entry {
+            id: "card".into(),
+            seq: 1,
+            turn: 1,
+            kind: Kind::Notice,
+            data: json!({"connectionRequest":request}),
+            created_at: 0,
+        };
+        app.entries.entry("bot".into()).or_default().insert(1, card);
+        app.selected = Some("bot".into());
+        app.open_connection();
+        let sent = || calls.locked().last().cloned().expect("a call");
+        let keys = |vars: Value, import: Value| json!({"method":"setLoginProfileKeys","body":{"loginProfile":"k1","vars":vars,"import":import}});
+
+        // No terminal: the key form, over the agent's sheet. A saved value never shows.
+        let Some(Overlay::Fields(f)) = app.overlays.last_mut() else { panic!("the key form") };
+        let names: Vec<_> = f.inputs.iter().map(|i| (i.name.as_str(), i.ed.text.as_str(), i.secret)).collect();
+        assert_eq!(names, [("OPENAI_API_KEY", "", true), ("+name", "", false), ("+value", "", true)]);
+        assert_eq!(f.inputs[0].placeholder, "Saved (type to replace)");
+        f.inputs[1].ed = Editor::with("OPENAI_BASE_URL");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Overlay::Fields(f)) = app.overlays.last_mut() else { panic!("the key form stays") };
+        assert_eq!(f.error.as_deref(), Some("Value is required."), "a named variable needs its value");
+        f.inputs[2].ed = Editor::with("https://example.com");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        reply(&mut app, &mut rx).await;
+        assert_eq!(sent(), keys(json!({"OPENAI_BASE_URL":"https://example.com"}), json!([])));
+        assert!(matches!(app.overlays.last(), Some(Overlay::Agent(_))), "saved: back on the agent's sheet");
+
+        // ^x on a saved variable removes it: an empty value.
+        app.open_login_keys("codex", "k1");
+        key(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        reply(&mut app, &mut rx).await;
+        assert_eq!(sent(), keys(json!({"OPENAI_API_KEY":""}), json!([])));
+
+        // ^l lists the login shell's variables; space ticks, ↵ imports the ticked ones and saves what was typed.
+        app.open_login_keys("codex", "k1");
+        let Some(Overlay::Fields(f)) = app.overlays.last_mut() else { panic!("the key form") };
+        f.inputs[0].ed = Editor::with("typed-before-import");
+        key(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        reply(&mut app, &mut rx).await;
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Overlay::KeyImport(i)) = app.overlays.last() else { panic!("the import list") };
+        assert_eq!((i.names.as_deref().map(<[String]>::len), i.importing), (Some(2), false), "nothing ticked yet");
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        reply(&mut app, &mut rx).await;
+        assert_eq!(sent(), keys(json!({"OPENAI_API_KEY":"typed-before-import"}), json!(["OPENAI_API_KEY"])));
+        assert!(matches!(app.overlays.last(), Some(Overlay::Agent(_))), "the list and the form both close");
         server.abort();
     }
 

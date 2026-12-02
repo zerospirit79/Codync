@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::{After, App, Bot, Dir, Entry, Focus, Msg, Overlay, Status, merge_toggles};
+use super::{After, App, Bot, Dir, Entry, Focus, Kind, Msg, Overlay, Status, merge_toggles};
 
 /// An entry the mirror doesn't hold, below the floor its bot's loaded chat had when this
 /// connection began: `seq` grows with insertion, so it predates the window and only arrived because
@@ -18,6 +18,10 @@ impl App {
         match m {
             Msg::Online(on) => {
                 self.online = on;
+                if !on {
+                    // The next connection may reach another host: nothing goes by this one's version.
+                    self.host_version.clear();
+                }
                 if !on && self.error.is_none() && self.bots.is_empty() {
                     // Say why instead of spinning on "Connecting…".
                     self.call("hello", json!({}), After::Hello);
@@ -37,9 +41,19 @@ impl App {
             Msg::Connected { since } => {
                 self.stream_since = since;
                 self.floors.clear();
+                self.reload_workflows();
             }
-            Msg::Event(v) => self.on_event(&v),
-            Msg::Reply(after, r) => self.on_reply(after, r),
+            // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0.
+            Msg::Event(mut v) => {
+                crate::tui::net::old_host::incoming(&mut v);
+                self.on_event(&v);
+            }
+            Msg::Reply(after, mut r) => {
+                if let Ok(v) = &mut r {
+                    crate::tui::net::old_host::incoming(v);
+                }
+                self.on_reply(after, r);
+            }
             Msg::FileDownload { id, status, done } => {
                 if self.download.as_ref().is_some_and(|job| job.id == id) {
                     self.flash(&status.unwrap_or_else(|error| format!("Download failed: {error}")));
@@ -57,26 +71,53 @@ impl App {
             Some("hello") => {
                 self.snapshot_floors();
                 self.network = v["network"].clone();
+                self.setups_changed(&v["agentSetups"], false);
+                self.workflows = v["workflows"].as_bool().unwrap_or(false);
                 if !v["usage"].is_null() {
                     self.usage = v["usage"].clone();
                 }
             }
+            // Not a rev event. An open workflow page loads again; every other screen ignores it.
+            Some("workflow") => self.on_workflow_event(v),
             Some("usage") => self.usage = v["usage"].clone(),
+            // Not a rev event: a model list the computer read again.
+            Some("models") => {
+                if let Some(backend) = v["backend"].as_str() {
+                    self.keep_models(Self::model_key(backend, v["loginProfile"].as_str()), &v["models"]);
+                }
+            }
             Some("screen") => self.screen = v["screen"].clone(),
             Some("network") => self.network_changed(&v["network"]),
+            Some("agentSetups") => self.setups_changed(&v["setups"], true),
             Some("cloud") => self.cloud = v["cloud"].clone(),
+            Some("name") => {
+                if let Some(name) = v["name"].as_str() {
+                    name.clone_into(&mut self.host);
+                }
+            }
+            Some("autoOrder") => self.auto_order = v["enabled"].as_bool(),
+            Some("threadKeepDays") => {
+                self.thread_keep_days = super::thread_keep::days(&v["days"]);
+                self.relist_older();
+            }
             Some("pairingRequests") => self.pairing_requests_changed(v),
             Some("bot") => {
                 self.upsert_bot(&v["bot"]);
+                self.close_idle_work_page();
                 self.memory_moved(&v["bot"]);
             }
             Some("artifact") => self.artifact_changed(&v["artifact"]),
+            Some("threadEntry") => self.thread_entries.keep(v["thread"].as_str(), &v["entry"]),
             Some("entry") => {
                 if let Some((bot, e)) = Entry::parse(&v["entry"])
                     && !self.outside_window(&bot, &e)
                 {
                     if !self.entries.get(&bot).is_some_and(|m| m.contains_key(&e.seq)) {
                         self.entry_added(&bot, &e);
+                        // A routine's run and a follow-up say in the chat that they began or were dropped.
+                        if e.kind == Kind::Notice {
+                            self.reload_details(&bot);
+                        }
                     }
                     self.entries.entry(bot).or_default().insert(e.seq, e);
                 }
@@ -108,12 +149,15 @@ impl App {
     fn upsert_bot(&mut self, v: &Value) {
         let Some(id) = v["id"].as_str() else { return };
         if v["deleted"].as_bool().unwrap_or(false) {
-            self.bots.remove(id);
+            if let Some(gone) = self.bots.remove(id) {
+                self.threads_ended(&gone.work, &[]);
+            }
             self.entries.remove(id);
             self.floors.remove(id);
             self.drafts.remove(id);
             self.files.remove(id);
             if self.selected.as_deref() == Some(id) {
+                self.close_find();
                 self.selected = None;
                 self.reply = None;
                 self.pick = None;
@@ -127,8 +171,19 @@ impl App {
         if self.bots.get(&new.id).is_none_or(|old| old.unread != new.unread) {
             self.reading.remove(&new.id);
         }
+        for task in &new.work {
+            let before = self.bots.get(&new.id).and_then(|old| old.work.iter().find(|t| t.id == task.id));
+            if let Some(thread) = &task.thread
+                && before.is_none_or(|old| old.dot != task.dot)
+            {
+                self.reading.remove(thread);
+            }
+        }
         let old = self.bots.insert(new.id.clone(), new.clone());
         let Some(old) = old else { return };
+        self.threads_ended(&old.work, &new.work);
+        self.follow_threads(&new.id);
+        self.keep_details_cursor(&new.id, (&old.work, old.max_threads));
         let watching = self.selected.as_deref() == Some(new.id.as_str()) && self.chat_visible() && self.term_focused;
         // A member's turn in a group is the group's: it alone says done / needs you.
         if !new.notify || watching || old.away().is_some() || new.away().is_some() {
@@ -167,6 +222,14 @@ impl App {
             self.network_reply(n, r);
             return;
         }
+        if let After::Mcp(m) = after {
+            self.mcp_reply(m, r);
+            return;
+        }
+        if let After::UsageOrder(to) = after {
+            self.usage_order_answered(to, r);
+            return;
+        }
         if matches!(after, After::Pairing | After::Cloud | After::PairingRequests | After::PairingDecided) {
             self.pair_reply(&after, r);
             return;
@@ -176,10 +239,12 @@ impl App {
             Err(e) => {
                 match after {
                     After::Hello => self.error = Some(e),
-                    After::Tracked => {}
+                    After::Tracked | After::ThreadPr { .. } => {}
                     After::History(id) => {
                         self.history_busy.remove(&id);
                     }
+                    // A background receipt: it is retried, not shown.
+                    After::Read(id) => self.read_failed(id),
                     After::Saved => match self.overlays.last_mut() {
                         Some(Overlay::Form(f)) => {
                             f.saving = false;
@@ -209,11 +274,15 @@ impl App {
             }
         };
         match after {
+            After::ThreadPr { thread, asked } => self.thread_pr_answered(&thread, asked, &v),
             After::Nothing
+            | After::Read(_)
             | After::Tracked
             | After::Answered(_)
             | After::Sheet(_)
             | After::Network(_)
+            | After::Mcp(_)
+            | After::UsageOrder(_)
             | After::Sent(_)
             | After::Connection(_, _)
             | After::Pairing
@@ -233,9 +302,27 @@ impl App {
                 v["home"].as_str().unwrap_or_default().clone_into(&mut self.home);
                 self.backends = v["backends"].as_array().cloned().unwrap_or_default();
                 self.analytics_hello(&v);
+                self.auto_order = v["autoOrder"].as_bool();
+                self.thread_keep_days = super::thread_keep::days(&v["threadKeepDays"]);
+                self.workflows = v["workflows"].as_bool().unwrap_or(false);
+                self.credentials_reset = v["credentialsReset"].as_bool().unwrap_or(false);
+                self.routine_folder = v["routineFolder"].as_bool().unwrap_or(false);
+                self.projects = v["projects"].as_bool().unwrap_or(false);
+                self.worktree_fill = v["worktreeFill"] == true;
+                self.unlimited_threads = v["unlimitedThreads"] == true;
+                self.rename_threads = v["renameThreads"] == true;
                 self.screen = v["screen"].clone();
+                // A thread's entries aren't in a connection's catch-up: the open transcripts ask for what they
+                // missed, now that the host's version says which name `threadEntries` goes by.
+                self.reload_thread_details();
             }
             After::Analytics => self.analytics_set(&v),
+            After::AutoOrder => self.auto_order_set(&v),
+            After::ThreadKeep => self.thread_keep_set(&v),
+            After::CredentialsReset => {
+                self.backends = v["backends"].as_array().cloned().unwrap_or_default();
+                self.flash("Saved credentials reset. Enter them again where you use them.");
+            }
             After::Backends => {
                 self.backends = v["backends"].as_array().cloned().unwrap_or_default();
                 self.flash("Agents refreshed");
@@ -360,6 +447,7 @@ impl App {
                 }
                 // The stream may already hold a newer copy (its delivery status).
                 if let Some((bot, e)) = Entry::parse(&value["entry"]) {
+                    super::kofi::sent();
                     self.entries.entry(bot).or_default().entry(e.seq).or_insert(e);
                 }
                 self.flash("Sent");
@@ -421,6 +509,26 @@ mod tests {
         connect(&mut app, 0);
         app.on_event(&entry_event(1));
         assert_eq!(seqs(&app), [1, 2, 4, 7, 9], "each connection replaces the floors");
+    }
+
+    #[test]
+    fn a_model_list_the_computer_read_again_replaces_the_one_shown() {
+        let mut app = test_app();
+        let key = App::model_key("codex", None);
+        app.keep_models(key.clone(), &json!({"models": [{"id": "old", "name": "Old"}], "fastMode": true}));
+        app.on_event(&json!({"type": "models", "backend": "codex", "loginProfile": null,
+            "models": {"models": [{"id": "new", "name": "New"}]}}));
+        let ids: Vec<_> = app
+            .models_for("codex", None)
+            .and_then(Option::as_ref)
+            .into_iter()
+            .flatten()
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(ids, ["new"]);
+        assert!(!app.has_fast_mode("codex", None), "Fast mode goes with the list that dropped it");
+        app.on_event(&json!({"type": "models", "loginProfile": null, "models": {"models": []}}));
+        assert!(app.models_for("codex", None).is_some(), "an event without its agent is passed over");
     }
 
     #[test]
@@ -491,5 +599,13 @@ mod tests {
         assert!(app.bots["b"].fast_refusal().is_some_and(|why| why.contains("requires extra usage")));
         app.upsert_bot(&json!({"id":"g", "kind":"group", "fastModeSupport":"offered"}));
         assert!(!app.bots["g"].fast_shown());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_forgets_the_hosts_version() {
+        let mut app = test_app();
+        app.host_version = "2.50.1".into();
+        app.on_msg(Msg::Online(false));
+        assert!(app.host_version.is_empty(), "the host that answers next may be another build");
     }
 }

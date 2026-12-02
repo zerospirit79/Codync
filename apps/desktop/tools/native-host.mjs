@@ -1,8 +1,8 @@
 // Builds the host the app bundles for the same environment as the app: node tools/native-host.mjs
 // dev|main compiles it in as CODYNC_ENV. Built on every package so a host made for another
 // environment is never shipped. macOS: build/native/codync-host (universal; Codync Dev: this Mac's
-// architecture only, since it never leaves the Mac that built it). Windows:
-// build/native/codync-host.exe and codync-hostw.exe (runs it at sign-in), plus the computer-use
+// architecture only, since it runs only on the Mac that built it and the Mac mini, both Apple
+// silicon). Windows: build/native/codync-host.exe and codync-hostw.exe (runs it at sign-in), plus the computer-use
 // driver the host starts from beside itself. Linux apps use the installed host, so there's
 // nothing to do there.
 import { copyFileSync, mkdirSync } from 'node:fs'
@@ -27,6 +27,15 @@ const profile = process.env.CODYNC_HOST_PROFILE ?? (env === 'dev' ? 'dev-app' : 
 if (!['dev-app', 'release'].includes(profile)) throw new Error(`unknown host profile ${profile}`)
 const build = (target) => run(cargo, ['build', '--profile', profile, '--manifest-path', join(host, 'Cargo.toml'), '--target', target])
 const built = (target, name) => join(host, 'target', target, profile, name)
+// Keychain trusts a certificate across rebuilds, but an ad hoc signature only for that one build. A Mac without
+// this certificate keeps the ad hoc signature, and Codync Dev's host asks for its key again after each rebuild.
+const signDevHost = (file) => {
+  try {
+    execFileSync('codesign', ['--force', '--timestamp=none', '--identifier', 'codync-host', '--sign', 'Apple Development: Pokai Lee (6KFK5J2LB4)', file], { stdio: 'pipe', timeout: 60_000 })
+  } catch (e) {
+    console.log(`host: keeping the ad hoc signature (${String(e.stderr ?? e.message).trim()})`)
+  }
+}
 mkdirSync(out, { recursive: true })
 if (process.platform === 'win32') {
   const target = process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc'
@@ -39,5 +48,6 @@ if (process.platform === 'win32') {
   const targets = env === 'dev' ? [native] : ['aarch64-apple-darwin', 'x86_64-apple-darwin']
   for (const target of targets) build(target)
   run('lipo', ['-create', '-output', join(out, 'codync-host'), ...targets.map((t) => built(t, 'codync-host'))])
+  if (env === 'dev') signDevHost(join(out, 'codync-host'))
 }
 console.log(`host: ${env}`)

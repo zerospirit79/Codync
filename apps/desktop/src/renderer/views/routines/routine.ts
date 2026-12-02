@@ -1,4 +1,4 @@
-import { trNow } from '../../lib/l10n.ts'
+import { trNow } from '../../lib/tr-now.ts'
 
 // Routines (kit Routine.swift, RoutineScheduleDraft.swift). The host hydrates, compiles,
 // validates and describes schedules; the app only keeps form values.
@@ -27,6 +27,8 @@ export interface Routine {
   nextRunAt?: number | null
   timeoutSeconds?: number | null
   lastError?: string | null
+  /** The folder its runs work in (each in a thread of its own); null or absent: the bot's own. */
+  folder?: string | null
 }
 
 export interface RoutineRun {
@@ -42,6 +44,9 @@ export interface RoutineRun {
 }
 
 export const isActiveRun = (run: RoutineRun) => ['pending', 'starting', 'running', 'recovering'].includes(run.status)
+
+/** `saveRoutine`'s `folder`, on a host that has it: the path, or null for the bot's own folder. */
+export const folderField = (folder: string | null, supported: boolean) => (supported ? { folder: folder || null } : {})
 
 /** A run's status in the routines list; a waiting retry says when it goes. */
 export function runLabel(run: RoutineRun, now = Date.now()) {
@@ -67,9 +72,31 @@ export function runLabel(run: RoutineRun, now = Date.now()) {
   }
 }
 
+/** A deadline a bot set for itself: one later turn in its own chat, then it is gone. */
+export interface FollowUp {
+  id: string
+  botId: string
+  /** When it is due (Unix ms). */
+  at: number
+  note: string
+  createdAt: number
+}
+
+/** When a waiting follow-up happens, for its row: the time today, the date too on another day, as `locale` writes them. */
+export function followUpLine(followUp: FollowUp, locale: string, now = Date.now()) {
+  // Due and waiting its turn behind what the bot is doing.
+  if (followUp.at <= now) return trNow('Follow-up due now')
+  const at = new Date(followUp.at)
+  const today = at.toDateString() === new Date(now).toDateString()
+  const when = today ? at.toLocaleTimeString(locale, { timeStyle: 'short' }) : at.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' })
+  return trNow('Follow-up at {time}').replaceAll('{time}', () => when)
+}
+
 export interface RoutineListing {
   routines: Routine[]
   runs: RoutineRun[]
+  /** The follow-ups still waiting; a host from before them sends none. */
+  followUps?: FollowUp[]
 }
 
 /** `url` is public through the Codync cloud (null while the cloud is off), `localUrl` works on the host itself. */
@@ -78,6 +105,8 @@ export interface RoutineWebhook {
   localUrl: string
   key: string
   connected: boolean
+  /** In no account, so public deliveries can't reach it. */
+  needsAccount?: boolean
 }
 
 /** Form values only. */
@@ -141,6 +170,32 @@ export type RepeatChoice = (typeof repeatChoices)[number]['id']
 
 export const repeatChoice = (style: string): RepeatChoice => repeatChoices.find((c) => c.id === style)?.id ?? 'custom'
 
+const weekdayKey = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
+const twoDigits = (n: number) => String(n).padStart(2, '0')
+
+/**
+ * The line under the schedule fields. The host's cron sentence is English, so this is
+ * built from the draft and translated with the same words as the fields above it.
+ */
+export function scheduleCaption(schedule: RoutineScheduleDraft, tr: (key: string) => string): string {
+  const time = `${twoDigits(schedule.hour)}:${twoDigits(schedule.minute)}`
+  const zone = schedule.zone
+  switch (schedule.calendarStyle) {
+    case 'hourly':
+      return `${tr('Hourly')} · :${twoDigits(schedule.minute)} · ${zone}`
+    case 'daily':
+      return `${tr('Daily')} · ${time} · ${zone}`
+    case 'weekdays':
+      return `${tr('Weekdays')} · ${time} · ${zone}`
+    case 'weekly':
+      return `${tr('Weekly')} · ${tr(weekdayKey[schedule.weekday] ?? 'Mon')} · ${time} · ${zone}`
+    default: {
+      const expression = schedule.expression.trim()
+      return expression ? `${expression} · ${zone}` : zone
+    }
+  }
+}
+
 /** The cron the host compiled for a checked schedule, to start Custom from the same times. */
 export const compiledCron = (preview: RoutineSchedulePreview | null) => {
   const [trigger] = preview?.triggers ?? []
@@ -148,14 +203,16 @@ export const compiledCron = (preview: RoutineSchedulePreview | null) => {
 }
 
 /** A timeout in seconds as people say it ("1 hour", "30 minutes", "90 seconds"); other text as typed. */
-export function durationText(text: string) {
+export function durationText(text: string, locale = 'en') {
   const value = text.trim()
   if (!/^\d+$/.test(value) || Number(value) === 0) return `${value}s`
   const seconds = Number(value)
-  const count = (amount: number, unit: string) => `${amount} ${unit}${amount === 1 ? '' : 's'}`
-  if (seconds % 3600 === 0) return count(seconds / 3600, 'hour')
-  if (seconds % 60 === 0) return count(seconds / 60, 'minute')
-  return count(seconds, 'second')
+  const unit = seconds % 3600 === 0 ? 'hour' : seconds % 60 === 0 ? 'minute' : 'second'
+  const amount = unit === 'hour' ? seconds / 3600 : unit === 'minute' ? seconds / 60 : seconds
+  return new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay: 'long' }).format(amount)
 }
+
+/** When it runs: each schedule line through `tr`, joined. */
+export const scheduleLine = (routine: Routine, tr: (text: string) => string) => routine.triggerDescriptions.map((line) => tr(line)).join(' · ')
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))

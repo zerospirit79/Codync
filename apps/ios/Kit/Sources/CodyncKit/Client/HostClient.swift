@@ -2,12 +2,18 @@ import Foundation
 
 public enum HostEvent: Sendable {
     case icons([String: CustomIcon], revision: Int64)
-    /// The stream's first event; `network` is nil from hosts before the network view.
-    case hello(hostId: String, rev: Int64, usage: Usage, screen: ScreenState?, network: NetworkView?)
+    /// The stream's first event; `network` is nil from hosts before the network view, `agentSetups` from hosts
+    /// before background installs. `catchUp` events follow before the live ones (nil from hosts before 2.32.0).
+    case hello(hostId: String, rev: Int64, usage: Usage, screen: ScreenState?, network: NetworkView?, agentSetups: [AgentSetup]?, catchUp: Int?)
     case bot(Bot)
     case botDeleted(id: String, rev: Int64)
     case entry(Entry)
+    /// An entry of a thread's transcript (`thread` is the thread's id): never part of a chat, and never in the
+    /// catch-up (`threadEntries` reads a thread back).
+    case threadEntry(thread: String, Entry)
     case usage(Usage)
+    /// An agent's model list the computer just read (`loginProfile` nil: the default login); no rev.
+    case models(backend: String, loginProfile: String?, AgentModels)
     case screen(ScreenState)
     /// An artifact published or renamed (the catch-up replays it too).
     case artifact(Artifact)
@@ -15,7 +21,19 @@ public enum HostEvent: Sendable {
     case call(CallCue)
     /// The computer's network changed (members, roles, presence, offered bots, cloud assistants).
     case network(NetworkView)
+    /// Where the computer's installs stand, after any of them changed (started, asked something, ended).
+    case agentSetups([AgentSetup])
+    /// The computer took a new name (a cloud computer renamed from any device): its `hello` says it from now on.
+    case name(String)
+    /// The computer's automatic bot order was switched (from any device): its `hello` says it from now on.
+    case autoOrder(Bool)
+    /// How long the computer keeps ended threads changed (from any device): its `hello` says it from now on.
+    case threadKeepDays(Int)
     case resync
+    /// One this app has no use for.
+    case skipped
+    /// A workflow change. It carries no `rev`; a decode failure is ignored, not `.undecodable`.
+    case workflow(WorkflowEvent)
     /// An event this app version couldn't decode (host newer/older than the app).
     case undecodable(type: String)
 }
@@ -33,18 +51,24 @@ public struct Empty: Codable, Sendable {
 /// A full editor update must explicitly clear a previous model override.
 struct BotUpdate: Encodable {
     let draft: BotDraft
-    private enum CodingKeys: String, CodingKey { case model, mode }
+    private enum CodingKeys: String, CodingKey { case model, mode, loginProfile, threadAgent }
 
     func encode(to encoder: Encoder) throws {
         try draft.encode(to: encoder)
         var container = encoder.container(keyedBy: CodingKeys.self)
         if draft.model == nil { try container.encodeNil(forKey: .model) }
         if draft.mode == nil { try container.encodeNil(forKey: .mode) }
+        if draft.loginProfile == nil { try container.encodeNil(forKey: .loginProfile) }
+        // Advisor mode off, on a host that has it; an older one gets neither key.
+        if draft.threadAgent == nil, draft.threadFallbacks != nil { try container.encodeNil(forKey: .threadAgent) }
     }
 }
 
 public struct HostClient: Sendable {
     public let transport: any HostTransport
+    /// The host's version once its hello said it: which name a thread's transcript is asked for under
+    /// (`HostClient+OldHosts.swift`).
+    public var hostVersion: String?
 
     public init(transport: any HostTransport) {
         self.transport = transport
@@ -54,13 +78,16 @@ public struct HostClient: Sendable {
     static let encoder = JSONEncoder()
 
     public func call<T: Decodable>(_ method: String, _ body: some Encodable = Empty(), timeout: TimeInterval = 20) async throws -> T {
-        let data = try await transport.call(method, body: try Self.encoder.encode(body), timeout: timeout)
+        // Hosts before 2.51.0: goes when minHost reaches 2.51.0.
+        let request = OldHostWire.request(method, try Self.encoder.encode(body), speaksThreads: speaksThreads)
+        let data = try await transport.call(request.method, body: request.body, timeout: timeout)
         return try Self.decoder.decode(T.self, from: data)
     }
 
     /// Catch-up since `since`, then live updates.
     public func events(since: Int64, client: String) -> AsyncThrowingStream<HostEvent, Error> {
-        map(transport.stream(.events(since: since, client: client)), Self.parseEvent)
+        // One this app has no use for still counts toward the catch-up `hello` announced.
+        map(transport.stream(.events(since: since, client: client))) { Self.parseEvent($0) ?? .skipped }
     }
 
     /// A setup terminal's output: everything so far, then live, finishing after `.exit`.
@@ -97,6 +124,7 @@ public struct HostClient: Sendable {
             var type: String
             var hostId: String?
             var rev: Int64?
+            var catchUp: Int?
         }
         struct BotWrap: Decodable { var bot: Bot }
         struct StubWrap: Decodable { var bot: BotStub }
@@ -115,7 +143,8 @@ public struct HostClient: Sendable {
             let usage = (try? d.decode(UsageWrap.self, from: data))?.usage ?? Usage()
             let screen = (try? d.decode(ScreenWrap.self, from: data))?.screen
             let network = (try? d.decode(NetworkWrap.self, from: data))?.network
-            return .hello(hostId: env.hostId ?? "", rev: env.rev ?? 0, usage: usage, screen: screen, network: network)
+            let setups = AgentSetup.list(in: data, event: false, decoder: d)
+            return .hello(hostId: env.hostId ?? "", rev: env.rev ?? 0, usage: usage, screen: screen, network: network, agentSetups: setups, catchUp: env.catchUp)
         case "bot":
             if let stub = try? d.decode(StubWrap.self, from: data), stub.bot.deleted == true {
                 return .botDeleted(id: stub.bot.id, rev: stub.bot.rev)
@@ -123,10 +152,20 @@ public struct HostClient: Sendable {
             return (try? d.decode(BotWrap.self, from: data)).map { .bot($0.bot) } ?? .undecodable(type: "bot")
         case "entry":
             return (try? d.decode(EntryWrap.self, from: data)).map { .entry($0.entry) } ?? .undecodable(type: "entry")
+        // Hosts before 2.51.0 (`taskEntry`, `task`): goes when minHost reaches 2.51.0.
+        case "threadEntry", "taskEntry":
+            // Not worth a rewind: the thread's page reads its transcript again.
+            struct ThreadEntryWrap: Decodable { var thread: String?; var task: String?; var entry: Entry }
+            guard let wrap = try? d.decode(ThreadEntryWrap.self, from: data), let thread = wrap.thread ?? wrap.task else { return nil }
+            return .threadEntry(thread: thread, wrap.entry)
         case "usage":
             return (try? d.decode(UsageWrap.self, from: data)).map { .usage($0.usage) }
         case "screen":
             return (try? d.decode(ScreenWrap.self, from: data)).map { .screen($0.screen) }
+        case "models":
+            // Not worth a rewind: a model panel asks for the list when it opens.
+            struct ModelsWrap: Decodable { var backend: String; var loginProfile: String?; var models: AgentModels }
+            return (try? d.decode(ModelsWrap.self, from: data)).map { .models(backend: $0.backend, loginProfile: $0.loginProfile, $0.models) }
         case "artifact":
             // Not worth a rewind: a card or the Library reads the artifact again.
             return (try? d.decode(ArtifactWrap.self, from: data)).map { .artifact($0.artifact) }
@@ -135,8 +174,24 @@ public struct HostClient: Sendable {
         case "network":
             // Not worth a rewind: the next stream's hello carries the view again.
             return (try? d.decode(NetworkWrap.self, from: data)).map { .network($0.network) }
+        case "agentSetups":
+            // Not worth a rewind: the next stream's hello carries them again.
+            return .agentSetups(AgentSetup.list(in: data, event: true, decoder: d) ?? [])
+        case "name":
+            struct NameWrap: Decodable { var name: String }
+            return (try? d.decode(NameWrap.self, from: data)).map { .name($0.name) }
+        case "autoOrder":
+            struct AutoOrderWrap: Decodable { var enabled: Bool }
+            return (try? d.decode(AutoOrderWrap.self, from: data)).map { .autoOrder($0.enabled) }
+        case "threadKeepDays":
+            struct KeepWrap: Decodable { var days: Int }
+            return (try? d.decode(KeepWrap.self, from: data)).map { .threadKeepDays($0.days) }
         case "resync":
             return .resync
+        case "workflow":
+            // A workflow event this build can't read is dropped. It has no rev, so it must not rewind the stream.
+            guard let event = try? d.decode(WorkflowEvent.self, from: data) else { return nil }
+            return .workflow(event)
         default:
             return nil
         }
@@ -151,15 +206,27 @@ public extension HostClient {
     /// The computer's network, read-only (hosts before it: "unknown method").
     func networkView() async throws -> NetworkView { try await call("networkView") }
 
+    /// Gives one of the account's cloud assistants the address `name` makes, on every computer. A name, not access.
+    func renameAssistant(clientId: String, name: String) async throws {
+        let _: Empty = try await call("renameAssistant", ["clientId": clientId, "name": name])
+    }
+
+    /// Takes one of the account's cloud assistants off the account; its address is never used again.
+    func forgetAssistant(clientId: String) async throws {
+        let _: Empty = try await call("forgetAssistant", ["clientId": clientId])
+    }
+
     /// Updates a computer that's behind this app to the latest release (`Hello.canUpdate`).
     func installHostUpdate() async throws {
         let _: Empty = try await call("installHostUpdate")
     }
 
-    /// The computer signs `claim` for the account this phone paired from (`Hello.joinAccount`), as JSON to
-    /// pass on to `CloudClient.completeClaim` as it came.
-    func joinAccount(_ claim: CloudClaim) async throws -> Data {
-        try await transport.call("joinAccount", body: try Self.encoder.encode(claim), timeout: 20)
+    /// The computer asks its user (up to 90 seconds), then signs `claim` for this phone's account
+    /// (`Hello.canJoinAccount`), as JSON to pass on to `CloudClient.completeClaim` as it came.
+    func joinAccount(_ claim: CloudClaim, certificate: DeviceCertificate) async throws -> Data {
+        struct Body: Encodable { var claimId: String; var nonce: String; var certificate: DeviceCertificate }
+        let body = Body(claimId: claim.claimId, nonce: claim.nonce, certificate: certificate)
+        return try await transport.call("joinAccount", body: try Self.encoder.encode(body), timeout: 120)
     }
 
     func history(botId: String, beforeSeq: Int64, limit: Int = 100) async throws -> [Entry] {
@@ -174,6 +241,38 @@ public extension HostClient {
         struct Res: Decodable { var entries: [Entry] }
         let res: Res = try await self.call("callEntries", ["botId": botId, "callId": call])
         return res.entries
+    }
+
+    /// A thread's transcript (the newest 500 entries, oldest first), ended or not: by a task's `thread`.
+    func threadEntries(botId: String, threadId: String) async throws -> [Entry] {
+        struct Res: Decodable { var entries: [Entry] }
+        let res: Res = try await call("threadEntries", ["botId": botId, "threadId": threadId])
+        return res.entries
+    }
+
+    /// Asks the computer to look a shown thread's pull request up again; it comes in the bot's `work[].pr`.
+    func refreshThreadPr(botId: String, threadId: String) async throws -> ShownPull {
+        try await call("refreshThreadPr", ["botId": botId, "threadId": threadId], timeout: 60)
+    }
+
+    /// One change to a task in a bot's box: `workFirst` (a waiting task moves to the front), `dropWork` (a waiting
+    /// or ended task goes), `retryWork` (a stopped or failed task waits again, last), `workStartAnyway` (a task that
+    /// waits for usage starts beside the others, closing none).
+    func work(_ method: String, botId: String, taskId: String) async throws {
+        let _: Empty = try await call(method, ["botId": botId, "taskId": taskId])
+    }
+
+    /// Starts a waiting task now: the working task `insteadOf` gives way, and starts again later. Without one, the
+    /// thread that started last gives way.
+    func workCutIn(botId: String, taskId: String, insteadOf: String? = nil) async throws {
+        struct Body: Encodable { var botId: String; var taskId: String; var insteadOf: String? }
+        let _: Empty = try await call("workCutIn", Body(botId: botId, taskId: taskId, insteadOf: insteadOf))
+    }
+
+    /// Stops one working task of the bot's, or all of them.
+    func stopWork(botId: String, taskId: String?) async throws {
+        struct Body: Encodable { var botId: String; var taskId: String? }
+        let _: Empty = try await call("stopWork", Body(botId: botId, taskId: taskId))
     }
 
     /// The newest 200 bot-to-bot notices between a bot's chat and a peer, oldest first.
@@ -230,6 +329,43 @@ public extension HostClient {
         let _: Empty = try await call("renameSection", body)
     }
 
+    /// A thread the user starts, opened by `text`: with `botId` on the bot's own settings (in its default project, else
+    /// its own folder), or with none on what `setup` names. The bot it went to (a thread without one: the computer's box
+    /// of them) and its task's id.
+    func startThread(botId: String?, text: String, setup: ThreadSetup?) async throws -> (botId: String, taskId: String) {
+        struct Req: Encodable { var botId: String?; var text: String; var setup: ThreadSetup? }
+        struct Res: Decodable { var botId: String; var taskId: String }
+        let res: Res = try await call("startThread", Req(botId: botId, text: text, setup: setup))
+        return (res.botId, res.taskId)
+    }
+
+    /// Puts `botId`'s task `taskId` on `model`, and with `login` on that agent and login: its thread runs on it from its
+    /// next turn, its bot's setup stays.
+    func setThreadModel(botId: String, taskId: String, model: ThreadSetup.Model, login: AgentLogin? = nil) async throws {
+        struct Req: Encodable {
+            var botId: String
+            var taskId: String
+            var model: ThreadSetup.Model
+            var backend: String?
+            var loginProfile: String?
+        }
+        let req = Req(botId: botId, taskId: taskId, model: model, backend: login?.backend, loginProfile: login?.loginProfile)
+        let _: Empty = try await call("setThreadModel", req)
+    }
+
+    func renameWork(botId: String, taskId: String, title: String) async throws {
+        struct Req: Encodable { var botId: String; var taskId: String; var title: String }
+        let _: Empty = try await call("renameWork", Req(botId: botId, taskId: taskId, title: title))
+    }
+
+    /// What the last thread without a bot started on here (`lastPlainThread`), for the next one to start on; nil when
+    /// there was none or it can't run now.
+    func lastPlainThread() async throws -> ThreadSetup? {
+        struct Res: Decodable { var setup: ThreadSetup? }
+        let res: Res = try await call("lastPlainThread", [String: String]())
+        return res.setup
+    }
+
     /// The chat read; a no-op when nothing there is unread.
     func markRead(_ id: String) async throws {
         let _: Empty = try await call("markRead", ["botId": id])
@@ -242,18 +378,20 @@ public extension HostClient {
         return res.entry
     }
 
-    /// `replyTo`: the chat message this one quotes.
+    /// `replyTo`: the chat message this one quotes. `replyPart`: the part of it the user selected.
     /// `pasted`: what the user pasted rather than typed, which memory never takes as their own words.
     /// `call`: the voice call it was said in (on-device or speech to text).
-    func send(botId: String, text: String, clientNonce: String, replyTo: String? = nil, attachments: [String]? = nil,
-              pasted: [String]? = nil, call: String? = nil) async throws -> Entry {
+    /// `taskId`: the bot's task whose thread it is for (no quote or call); the entry that comes back is in that thread's
+    /// transcript.
+    func send(botId: String, text: String, clientNonce: String, replyTo: String? = nil, replyPart: String? = nil,
+              attachments: [String]? = nil, pasted: [String]? = nil, call: String? = nil, taskId: String? = nil) async throws -> Entry {
         struct Body: Encodable {
-            var botId: String; var text: String; var clientNonce: String; var replyTo: String?; var attachments: [String]?
-            var pasted: [String]?; var call: String?
+            var botId: String; var text: String; var clientNonce: String; var replyTo: String?; var replyPart: String?
+            var attachments: [String]?; var pasted: [String]?; var call: String?; var taskId: String?
         }
         struct Res: Decodable { var entry: Entry }
-        let body = Body(botId: botId, text: text, clientNonce: clientNonce, replyTo: replyTo, attachments: attachments,
-                        pasted: pasted?.isEmpty == false ? pasted : nil, call: call)
+        let body = Body(botId: botId, text: text, clientNonce: clientNonce, replyTo: replyTo, replyPart: replyPart, attachments: attachments,
+                        pasted: pasted?.isEmpty == false ? pasted : nil, call: call, taskId: taskId)
         let res: Res = try await self.call("send", body)
         return res.entry
     }
@@ -261,15 +399,32 @@ public extension HostClient {
     /// Bytes per `upload` call: base64 of it stays well under the channel's 1 MiB message.
     static let uploadChunk = 384 * 1024
 
-    /// Sends one file in chunks for a later `send`; `id` names the upload there.
-    func upload(botId: String, id: String, name: String, data: Data) async throws {
-        struct Body: Encodable { var botId, uploadId, name, data: String; var offset: Int; var done: Bool }
+    /// Uploads a message's `files` for its `send`: their upload ids, in order. Each attempt takes fresh ids, so a retry never
+    /// appends to a half-sent file. `sent` hears the bytes of all of them sent so far. `taskId`: for the thread of that
+    /// task of the bot's instead of its chat.
+    func upload(botId: String, taskId: String? = nil, files: [OutgoingFile], sent: @Sendable (Int) -> Void = { _ in }) async throws -> [String] {
+        var ids: [String] = []
+        var done = 0
+        for file in files {
+            let id = UUID().uuidString
+            let before = done
+            try await upload(botId: botId, taskId: taskId, id: id, name: file.name, data: file.data) { sent(before + $0) }
+            done += file.data.count
+            ids.append(id)
+        }
+        return ids
+    }
+
+    /// Sends one file in chunks for a later `send`; `id` names the upload there. `sent` hears the bytes sent so far.
+    private func upload(botId: String, taskId: String?, id: String, name: String, data: Data, sent: @Sendable (Int) -> Void) async throws {
+        struct Body: Encodable { var botId: String; var taskId: String?; var uploadId, name, data: String; var offset: Int; var done: Bool }
         var offset = 0
         repeat {
             let end = min(offset + Self.uploadChunk, data.count)
             let chunk = data.subdata(in: offset..<end).base64EncodedString()
-            let _: Empty = try await call("upload", Body(botId: botId, uploadId: id, name: name, data: chunk, offset: offset, done: end == data.count), timeout: 60)
+            let _: Empty = try await call("upload", Body(botId: botId, taskId: taskId, uploadId: id, name: name, data: chunk, offset: offset, done: end == data.count), timeout: 60)
             offset = end
+            sent(offset)
         } while offset < data.count
     }
 
@@ -287,6 +442,32 @@ public extension HostClient {
         return out
     }
 
+    /// The user's name for this computer, empty for its hostname; answers the name every app shows now.
+    func setComputerName(_ name: String) async throws -> String {
+        struct Named: Decodable { var name: String }
+        let named: Named = try await self.call("setComputerName", ["name": name])
+        return named.name
+    }
+
+    /// Whether a bot with a new message moves to the top of the roster.
+    func setAutoOrder(_ enabled: Bool) async throws {
+        let _: Empty = try await self.call("setAutoOrder", ["enabled": enabled])
+    }
+
+    /// How many days after a thread last finished the computer deletes it (0 never, else 7 to 3650); answers the
+    /// days it keeps now.
+    func setThreadKeepDays(_ days: Int) async throws -> Int {
+        struct Kept: Decodable { var days: Int }
+        let kept: Kept = try await self.call("setThreadKeepDays", ["days": days])
+        return kept.days
+    }
+
+    /// A page of the ended threads of every bot that ended before `before` (the newest when nil), newest first.
+    func olderThreads(before: Int64?) async throws -> OlderThreadsPage {
+        struct Body: Encodable { var before: Int64? }
+        return try await self.call("olderThreads", Body(before: before))
+    }
+
     /// The user makes this bot the lead, in place of the one before.
     func setLead(_ botId: String) async throws {
         let _: Empty = try await self.call("setLead", ["botId": botId])
@@ -302,12 +483,13 @@ public extension HostClient {
     /// The call is on (again, for a provider session that was replaced): the voice's instructions and tools, and a
     /// realtime provider's credential. `mode`: `realtime`, `speech` or `device`.
     func startCall(botId: String, call: String, mode: String, provider: VoiceProvider? = nil, model: String? = nil,
-                   voice: String? = nil, language: String?) async throws -> CallSession {
+                   voice: String? = nil, language: String?, googleSearch: Bool = false) async throws -> CallSession {
         struct Body: Encodable {
             var botId, callId, mode: String; var provider, model, voice, language: String?
+            var googleSearch: Bool
         }
         let body = Body(botId: botId, callId: call, mode: mode, provider: provider?.rawValue, model: model, voice: voice,
-                        language: language)
+                        language: language, googleSearch: googleSearch)
         let data = try await transport.call("startCall", body: try Self.encoder.encode(body), timeout: 30)
         return try CallSession(json: data)
     }
@@ -342,19 +524,46 @@ public extension HostClient {
         let _: Empty = try await call("stop", ["botId": botId])
     }
 
+    /// The bot's agent starts over with a fresh context; the chat stays.
+    func newSession(_ botId: String) async throws {
+        let _: Empty = try await call("newSession", ["botId": botId])
+    }
+
     /// A queued message, now: into the running turn when the agent can take it, else as the next one (host 2.39.0).
-    func steer(botId: String, entryId: String) async throws {
-        let _: Empty = try await call("steer", ["botId": botId, "entryId": entryId])
+    /// `taskId`: the bot's task whose thread the message waits in.
+    func steer(botId: String, entryId: String, taskId: String? = nil) async throws {
+        let _: Empty = try await call("steer", QueuedMessage(botId: botId, entryId: entryId, taskId: taskId))
     }
 
     /// A queued message taken back: it never goes out (host 2.39.0).
-    func unqueue(botId: String, entryId: String) async throws {
-        let _: Empty = try await call("unqueue", ["botId": botId, "entryId": entryId])
+    func unqueue(botId: String, entryId: String, taskId: String? = nil) async throws {
+        let _: Empty = try await call("unqueue", QueuedMessage(botId: botId, entryId: entryId, taskId: taskId))
+    }
+
+    private struct QueuedMessage: Encodable {
+        var botId: String
+        var entryId: String
+        var taskId: String?
+    }
+
+    func devServer(_ action: DevServer.Action, botId: String, id: String) async throws {
+        let _: Empty = try await call(action.rawValue, ["botId": botId, "id": id])
+    }
+
+    /// The server's recent output.
+    func devServerLogs(botId: String, id: String) async throws -> String {
+        struct Res: Decodable { var text: String }
+        let res: Res = try await call("devServerLogs", ["botId": botId, "id": id])
+        return res.text
     }
 
     func respondPermission(entryId: String, optionId: String?) async throws {
         struct Body: Encodable { var entryId: String; var optionId: String? }
         let _: Empty = try await call("respondPermission", Body(entryId: entryId, optionId: optionId))
+    }
+
+    func respondDecision(entryId: String, option: String) async throws {
+        let _: Empty = try await call("respondDecision", ["entryId": entryId, "option": option])
     }
 
     /// Push tickets are bound to this device's key; `pushKey` lets the host seal notification text (§6.7).
@@ -382,10 +591,6 @@ public extension HostClient {
         let _: Empty = try await call("registerActivity", ["botId": botId, "ticket": ticket])
     }
 
-    func usage(refresh: Bool = false) async throws -> Usage {
-        try await call("usage", ["refresh": refresh])
-    }
-
     func selectWorkspace(_ path: String) async throws -> String {
         struct Reply: Decodable { var path: String }
         let reply: Reply = try await call("selectWorkspace", ["path": path])
@@ -396,32 +601,6 @@ public extension HostClient {
         struct Body: Encodable { var path: String? }
         return try await call("listDirs", Body(path: path))
     }
-
-    // MARK: remote screen
-
-    func screenStatus() async throws -> ScreenState { try await call("screenStatus") }
-
-    func screenPrepare() async throws -> ScreenConnection {
-        let relay = if let channel = transport as? ChannelTransport { try await channel.screenRelayRequired() } else { false }
-        return try await call("screenPrepare", ["relay": relay, "trickle": true])
-    }
-
-    /// Sends the offer using the prepared session’s negotiated ICE mode.
-    /// Trickle negotiations use a fresh session for every connection attempt.
-    func screenOffer(sdp: String, session: String?, display: UInt32?) async throws -> ScreenAnswer {
-        struct Body: Encodable { var sdp: String; var session: String?; var display: UInt32? }
-        return try await call("screenOffer", Body(sdp: sdp, session: session, display: display), timeout: 30)
-    }
-
-    func screenClose(session: String) async throws {
-        let _: Empty = try await call("screenClose", ["session": session])
-    }
-
-    /// Takes control from bots (they can still look) or hands it back.
-    func screenTakeover(_ on: Bool) async throws -> ScreenState {
-        try await call("screenTakeover", ["on": on])
-    }
-
 }
 
 // MARK: - Agent setup
@@ -434,22 +613,81 @@ public extension HostClient {
     }
 
     /// Starts (or rejoins) installing or signing in to `backend` in a terminal on the computer.
-    /// `method`: a terminal sign-in method from `agentAuth`; nil runs Codync's own command.
-    func agentSetup(backend: String, step: SetupStep, method: String?, cols: Int, rows: Int) async throws -> String {
-        struct Body: Encodable { var backend: String; var step: SetupStep; var method: String?; var cols: Int; var rows: Int }
+    /// `method`: a terminal sign-in method from `agentAuth`; nil runs Codync's own command. `loginProfile`: the
+    /// login profile a `login` signs in; nil for the computer's own.
+    func agentSetup(backend: String, step: SetupStep, method: String?, loginProfile: String? = nil, cols: Int, rows: Int) async throws -> String {
+        struct Body: Encodable { var backend: String; var step: SetupStep; var method: String?; var loginProfile: String?; var cols: Int; var rows: Int }
         struct Res: Decodable { var term: String }
         // The first sign-in through a registry build can download it.
-        let res: Res = try await call("agentSetup", Body(backend: backend, step: step, method: method, cols: cols, rows: rows), timeout: 300)
+        let res: Res = try await call("agentSetup", Body(backend: backend, step: step, method: method, loginProfile: loginProfile, cols: cols, rows: rows), timeout: 300)
         return res.term
     }
 
     /// Starts the agent to see whether it's signed in and how it can be (first run may download it).
-    func agentModels(_ backend: String) async throws -> AgentModels {
-        try await call("agentModels", ["backend": backend], timeout: 300)
+    /// `loginProfile`: the login profile to list them for; nil for the computer's own. The computer answers with the
+    /// list it kept when it has one; `refresh` waits for a new one.
+    func agentModels(_ backend: String, loginProfile: String? = nil, refresh: Bool = false) async throws -> AgentModels {
+        try await call("agentModels", AgentModelsRequest(backend: backend, loginProfile: loginProfile, refresh: refresh ? true : nil), timeout: 300)
     }
 
     func agentAuth(_ backend: String) async throws -> AgentAuth {
         try await call("agentAuth", ["backend": backend], timeout: 300)
+    }
+
+    /// A new login profile for `backend` (an account one is signed out, an API key one has no key yet), and the
+    /// agent list with it.
+    func addLoginProfile(_ backend: String, kind: LoginProfile.Kind) async throws -> (loginProfile: LoginProfile, backends: [Backend]) {
+        struct Res: Decodable { var loginProfile: LoginProfile; var backends: [Backend] }
+        let res: Res = try await call("addLoginProfile", ["backend": backend, "kind": kind.rawValue])
+        return (res.loginProfile, res.backends)
+    }
+
+    /// Asks the login profile's agent whether its sign-in went through, and as whom.
+    func loginProfileAuth(_ backend: String, loginProfile: String) async throws -> [Backend] {
+        struct Res: Decodable { var backends: [Backend] }
+        let res: Res = try await call("agentAuth", ["backend": backend, "loginProfile": loginProfile], timeout: 300)
+        return res.backends
+    }
+
+    /// Has the login profile's agent sign it in itself, in a browser on the computer; returns once that's done.
+    func signInLoginProfile(_ backend: String, loginProfile: String) async throws -> [Backend] {
+        struct Res: Decodable { var backends: [Backend] }
+        let res: Res = try await call("agentAuthenticate", ["backend": backend, "loginProfile": loginProfile], timeout: 660)
+        return res.backends
+    }
+
+    /// Names a login profile (`loginProfile` nil: the default one); an empty name clears it back to who it signs in.
+    func renameLoginProfile(_ backend: String, loginProfile: String?, name: String) async throws -> [Backend] {
+        struct Body: Encodable { var backend: String; var loginProfile: String?; var name: String }
+        struct Res: Decodable { var backends: [Backend] }
+        let res: Res = try await call("renameLoginProfile", Body(backend: backend, loginProfile: loginProfile, name: name))
+        return res.backends
+    }
+
+    /// Fails while something still uses the login profile.
+    func removeLoginProfile(_ loginProfile: String) async throws -> [Backend] {
+        struct Res: Decodable { var backends: [Backend] }
+        let res: Res = try await call("removeLoginProfile", ["loginProfile": loginProfile])
+        return res.backends
+    }
+
+    /// An API key login profile's variables. `vars`: what the user typed (an empty value removes that variable);
+    /// `importing`: names whose values the computer reads from its login shell now.
+    func setLoginProfileKeys(_ loginProfile: String, vars: [String: String], importing: [String]) async throws -> [Backend] {
+        struct Body: Encodable {
+            var loginProfile: String; var vars: [String: String]; var importing: [String]
+            private enum CodingKeys: String, CodingKey { case loginProfile, vars, importing = "import" }
+        }
+        struct Res: Decodable { var backends: [Backend] }
+        let res: Res = try await call("setLoginProfileKeys", Body(loginProfile: loginProfile, vars: vars, importing: importing), timeout: 60)
+        return res.backends
+    }
+
+    /// The names (never the values) of the login shell's variables, to import into an API key login profile.
+    func loginShellVariables() async throws -> [String] {
+        struct Res: Decodable { var names: [String] }
+        let res: Res = try await call("loginShellVariables", timeout: 60)
+        return res.names
     }
 
     /// Lets the agent sign itself in; returns once it's done (or gave up).
@@ -477,7 +715,9 @@ public extension HostClient {
     }
 }
 
-public struct ScreenAnswer: Codable, Sendable {
-    public var session: String
-    public var sdp: String
+/// `agentModels`' body: no `loginProfile` (the default login) when it's nil.
+struct AgentModelsRequest: Encodable {
+    var backend: String
+    var loginProfile: String?
+    var refresh: Bool?
 }

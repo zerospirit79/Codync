@@ -7,34 +7,52 @@ released version's section; a version without one gets the PRs' "What's New: And
 else a generic "Bug fixes and improvements" line. Delete old sections.
 -->
 
-## 2.39.1
+## 2.56.0
 ### zh-Hant
-- 推理強度滑桿新增漸層點陣，讓不同強度更容易辨識。
+- 通知改成小圓點：白色是新回覆，琥珀色等你回應，珊瑚紅是 thread 失敗；只有你開的 thread 會通知。
+- Thread 可中途換 agent 或登入；無 bot 的新 thread 沿用上次的選擇。
+- Thread 右上角：上下文圓環、「再試一次」和含「重新命名」的「…」選單。
+- 接近 agent 用量上限而等待的工作會寫出原因，並有「仍然開始」。
+- bot 設定新增「接近用量上限時放慢」，可關閉。
+- 讀不到用量或用量已重置時，工作不再卡住。
+- 「推理強度」滑桿軌道看得見了，每級有觸感回饋。
+- Android 12 以下打開 artifact 不再閃退。
+### en-US
+- One dot, no numbers: white new, amber waits on you, coral failed; only your threads notify.
+- Switch a thread's agent or login; bot-less threads reuse your last choice.
+- Threads: context ring, Try again, … menu with Rename.
+- Tasks waiting near a usage limit say so, with Start anyway.
+- New bot setting: Slow down near usage limit.
+- No more waiting on an unread or reset usage limit.
+- Effort slider: visible track, haptic ticks.
+- Artifacts open on Android 12 and earlier.
+
+## 2.55.0
+### zh-Hant
+- Thread 的 GitHub PR 依狀態上色顯示在上方與清單中，點一下打開。
+- 開新 thread 可選資料夾和模型，thread 裡也能換模型。
+- 背景工作顯示在輸入框上方，跑完後 Claude Code 會自己接著處理。
+- 資料夾選擇器的最近資料夾集中在一張卡片，並有「取消」。
+- 推理強度旁顯示目前程度；「快速模式」改成開關。
+- Codync 建立的資料夾顯示「專屬資料夾」；無 bot 的 thread 歸在「No bot」。
+- 打字時新訊息不再和輸入框重疊。
+- 擴充套件多了「登入設定」；登入代理時可「複製連結」和「貼上」。
+- 在 bot 聊天輸入 `/side` 可在它忙時問進度（Claude Code）。
+- 關掉安裝畫面後安裝會在電腦上繼續，失敗可重試。
+- 透過 MCP 開始的 thread 會標示來源 App，手機也能撤銷 MCP App。
+- Routine 設定改成三組卡片，頻率和星期直接點選。
+- bot 的「同時幾個 thread」多了「不限」。
+- 「網路」頁列出雲端助理（如 chatgpt@cloud）、它的信與存取規則。
 
 ### en-US
-- The reasoning effort slider now uses a dotted gradient to make levels easier to distinguish.
-
-## 2.39.0
-### zh-Hant
-- 第一次設定時，如果帳號裡已有電腦，可以向它申請訪問，或配對一臺新電腦（例如 VPS）。安裝頁也能一鍵複製網站連結，到電腦上下載。
-- bot 工作中送出的訊息會排在輸入框上方，可立即送出或收回。
-- bot 用了不只一種智慧體時，列表會在頭像左下角標出各自的智慧體標誌，可在「設定 › 外觀」關閉。
-- 修正與電腦的連線中斷時，app 可能閃退的問題。
-- 語音通話中語音辨識偶爾出錯時，會送出已聽到的內容並繼續聆聽，不再直接結束通話。
-- 介面新增巴西葡萄牙文：可在設定選擇「Português (Brasil)」，或跟隨系統的葡萄牙文語言。
-- 新增俄文介面：在設定選擇「Русский」，或跟隨系統的俄文語言。
-- 用 QR Code 配對的電腦如果當下沒能加入帳號，下次連上時會自動補上。
-- 語音通話的對話紀錄更好讀，通話列在 bot 沒說話時也會顯示一排靜止的點。
-- 排隊狀態、例行任務和執行紀錄會跟隨介面語言，名稱與訊息保留原文。
-- 新增義大利文介面：可在設定選擇「Italiano」，或跟隨系統的義大利文語言。
-- 擴充功能的「已安裝」提示也會顯示技能的圖示。
-
-### en-US
-- Messages sent while a bot works wait above the box: send now or take back.
-- First-time setup offers your account's computers or a new one.
-- When bots use different agents, the list shows each one's logo (off in Settings).
-- Fixed a crash when the connection dropped.
-- A one-off speech error no longer ends a voice call.
-- Choose Português (Brasil), Русский or Italiano in Settings.
-- A QR-paired computer joins your account when it next connects.
-- Calls read more clearly.
+- Threads show their PR, colored by state; tap to open.
+- New threads: pick the folder and model.
+- Background work shows above the message box.
+- Folder picker: recents, Cancel.
+- Effort shows its level; Fast mode switch.
+- Bot-less threads: Own folder, one No bot group.
+- Replies no longer cover the message box.
+- Login profiles; `/side` for busy bots.
+- Background installs; simpler routines; Unlimited threads.
+- MCP threads name their app.
+- Network: assistants, mail, access rules.

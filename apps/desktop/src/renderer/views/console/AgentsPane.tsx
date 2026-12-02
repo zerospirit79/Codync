@@ -44,7 +44,7 @@ export function AgentsPane() {
     <VStack align="stretch" gap={0} className="console-pane">
       <div className="console-toolbar">
         <Text size="caption" tone="secondary">{tr('Folder for new agents')}</Text>
-        <input className="console-input grow" value={cwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} aria-label="Folder for new agents" />
+        <input className="console-input grow" value={cwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} aria-label={tr('Folder for new agents')} />
         <Switch on={restore} onChange={setRestore}>{tr('Restore at sign-in')}</Switch>
       </div>
       <ConsoleError error={error ?? failure} />

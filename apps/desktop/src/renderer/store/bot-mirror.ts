@@ -1,3 +1,4 @@
+import type { HostAlert } from '@shared/alerts'
 import { checkVersions, isBelow, type VersionMismatch } from '@shared/compat'
 import { mixesAgents } from '@shared/fallbacks'
 import {
@@ -10,27 +11,40 @@ import {
   type PairingRequest,
   type ScreenState,
   type Usage,
+  normalizeBot,
   withoutRemoved,
 } from '@shared/models'
 import type { NetworkView, RecoveryCode } from '@shared/network'
-import type { HostClient, HostRoute, HostTransport } from '../client/host-client'
+import { changedToNotice, type AgentSetup } from '@shared/agent-setups'
+import { HostError, type HostClient, type HostRoute, type HostTransport } from '../client/host-client'
+import type { CloudPlacement } from '../lib/cloud-computer'
+import type { RunDetail, WorkflowDetail, WorkflowStep, WorkflowSummary } from '../views/workflows/workflow'
+import { readAccessGroups } from '../lib/access-rules'
 import { rosterOrder } from '../lib/computer-roster'
 import { HOST_UPDATE_WAIT, hostVersionLine, offerHostUpdate, type HostUpdate, type HostUpdateOffer, type HostVersionLine } from '../lib/host-update'
 import { Observable } from '../lib/observable'
 import { hostHasSections } from '../lib/roster-sections'
 import { ComposerDrafts } from '@shared/composer-drafts'
 import { canLoadHistory } from '@shared/mirror-window'
+import { fromOldBot, fromOldEntry } from '@shared/old-host'
+import { wireMaxThreads } from '@shared/work'
 import { loadIconCache, saveIconCache } from '../lib/icon-cache'
-import { trNow } from '../lib/l10n.ts'
+import { trNow } from '../lib/tr-now.ts'
+import { ThreadTranscripts } from './thread-transcripts'
+import { OlderThreads } from './older-threads'
+import type { AgentModels } from '@shared/agent-models'
 
 /** The first host where the user picks the lead and may delete it. */
 const LEAD_CHOICE_HOST = '2.33.0'
+/** The first host the user names (`setComputerName`). */
+const COMPUTER_NAME_HOST = '2.50.0'
 
 export type Connection =
   | { kind: 'unpaired' }
   | { kind: 'connecting' }
   | { kind: 'online' }
-  | { kind: 'computerOffline'; lastSeen: number | null }
+  /** `waking`: the relay is starting it (a cloud computer asleep). */
+  | { kind: 'computerOffline'; lastSeen: number | null; waking?: boolean }
   | { kind: 'offline'; message: string }
   | { kind: 'unauthorized'; message: string }
 
@@ -66,6 +80,7 @@ export class BotMirror extends Observable {
 
   /** Stores a bot the host sent, with its custom icon. */
   protected putHostBot(bot: Bot): Bot {
+    this.olderThreads.keep(bot.id, this.bots.get(bot.id)?.work, bot.work)
     const stored = this.withIcon(bot)
     this.bots.set(stored.id, stored)
     return stored
@@ -73,6 +88,8 @@ export class BotMirror extends Observable {
   computer: Computer
   connection: Connection = { kind: 'connecting' }
   hostRoute: HostRoute | null = null
+  /** Set for a Codync Cloud computer: who runs it, where, and whether it's awake (the account's computer list). */
+  cloudHosting: CloudPlacement | null = null
   client: HostClient | null = null
   hello: Hello | null = null
   hostVersion: { version: string; minApp?: string | null } | null = null
@@ -80,32 +97,63 @@ export class BotMirror extends Observable {
   hostUpdate: HostUpdate | null = null
   bots = new Map<string, Bot>()
   entries = new Map<string, Entry[]>()
+  private threadTranscripts = new ThreadTranscripts()
+  /** Ended threads from before the last day, listed on the Threads page (`hello.threadKeepDays` hosts). */
+  readonly olderThreads = new OlderThreads(() => this.changed())
   usage: Usage = { providers: [] }
+  /** The agents' model lists this computer gave, by agent and login profile: a model picker opens on one at once. */
+  private readonly modelLists = new Map<string, AgentModels>()
   screen: ScreenState | null = null
   accessRequests: AccessRequest[] = []
   pairingRequests: PairingRequest[] = []
   cloud: CloudStatus | null = null
   /** This computer's network; null until known, and on hosts without `networkView`. */
   network: NetworkView | null = null
+  /** The computer's installs, running on their own or just ended (`agentSetups`). */
+  agentSetups: AgentSetup[] = []
+  /** The host keeps an install running with no app watching (`agentSetups` in its stream's hello); an older one ends
+   *  it when its terminal closes. */
+  runsSetups = false
+  /** Installs that ended or ask something since the user last looked: Extensions shows each until it is opened or put away. */
+  setupNotices: AgentSetup[] = []
   /** A new network's recovery code until the user says they saved it: the host keeps it nowhere. */
   recoveryCode: RecoveryCode | null = null
   historyComplete = new Set<string>()
   readonly composerDrafts: ComposerDrafts
   lastError: string | null = null
+  /** Set when `lastError` must not open the generic failure dialog. */
+  quietError = false
+  workflows: WorkflowSummary[] = []
+  workflowMethodMissing = false
+  workflowSession: { id: string; dirty: boolean; runId: string | null; followLive: boolean } | null = null
+  workflowDetail: WorkflowDetail | null = null
+  workflowDetailToken = 0
+  workflowRunToken = 0
+  workflowRun: RunDetail | null = null
+  /** The latest state of a step run on its own ("Run this step"): it belongs to no run, so `workflowRun` never carries it. */
+  workflowSoloStep: WorkflowStep | null = null
+  /** The host predates `workflowStep`: a solo step's event can't be read back, while every other workflow method works. */
+  workflowStepMissing = false
+  workflowDeleted: string | null = null
   /** A kit view selected a bot on this store (new bot or group, editor); the account picks it up. */
   selection: string | null = null
   /** Permission cards whose answer is on its way, with the chosen option. */
   answering = new Map<string, string>()
 
   onRosterChanged: (() => void) | null = null
+  /** The host's alerts for bots no chat on screen shows (a system notification, if the user turned those on). */
+  onAlert: ((alert: HostAlert) => void) | null = null
   onComputerChanged: ((c: Computer) => void) | null = null
 
   protected waiting = 0
   protected rev = 0
+  /** While everything is fetched again (`refetchAll`): the entries the computer has sent since it began. */
+  protected refetched: Set<string> | null = null
   protected hostId: string | null = null
   protected retired = false
   protected unreadable = false
   protected saveTimer: ReturnType<typeof setTimeout> | null = null
+  /** What the mirror was synced under (`syncStamp`): from the cache, then from each hello. Null: nothing held yet. */
   protected cacheStamp: string | null = null
 
   constructor(
@@ -143,6 +191,62 @@ export class BotMirror extends Observable {
     return this.hello?.name ?? this.computer.name
   }
 
+  /** The automatic bot order switch as the computer has it: switched here, or its `autoOrder` event (another device). */
+  showAutoOrder(on: boolean) {
+    if (!this.hello || this.hello.autoOrder === on) return
+    this.hello = { ...this.hello, autoOrder: on }
+    this.changed()
+  }
+
+  /** When old threads are deleted as the computer has it: chosen here, or its `threadKeepDays` event (another device). */
+  showThreadKeepDays(days: number) {
+    if (!this.hello || this.hello.threadKeepDays === days) return
+    this.hello = { ...this.hello, threadKeepDays: days }
+    // The computer deletes what the new choice no longer keeps: list them again.
+    this.olderThreads.reset()
+    this.changed()
+  }
+
+  /** `backend`'s model list for `loginProfile` (null: the default login) as this computer gave it last. */
+  modelsFor(backend: string, loginProfile: string | null): AgentModels | null {
+    return this.modelLists.get(`${backend}/${loginProfile ?? ''}`) ?? null
+  }
+
+  keepModels(backend: string, loginProfile: string | null, list: AgentModels) {
+    this.modelLists.set(`${backend}/${loginProfile ?? ''}`, list)
+    this.changed()
+  }
+
+  /** A new name for this computer: its host's `name` event, or a cloud computer renamed from here (shown before its host,
+   * asleep perhaps, says so). */
+  setHostName(name: string) {
+    if (!this.hello || this.hello.name === name) return
+    this.hello = { ...this.hello, name }
+    this.changed()
+  }
+
+  setCloudHosting(hosting: CloudPlacement | null) {
+    if (JSON.stringify(hosting) === JSON.stringify(this.cloudHosting)) return
+    this.cloudHosting = hosting
+    this.changed()
+  }
+
+  /** A Codync Cloud computer that's asleep, or on its way up: a connection or a message wakes it, so it isn't offline. */
+  get isAsleep() {
+    return this.connection.kind === 'computerOffline' && (this.isWaking || this.cloudHosting?.state === 'stopped' || this.cloudHosting?.state === 'stopping')
+  }
+
+  /** The relay is waking this cloud computer (about 10 to 30 seconds): it's coming, not offline. Only the relay says so:
+   * the account list's `starting` stays after a wake whose host never came back. */
+  get isWaking() {
+    return this.connection.kind === 'computerOffline' && this.connection.waking === true
+  }
+
+  /** A Codync Cloud computer older than this app's `minHost`: the cloud updates it on its own (this app's `Codync-App` header asks for it). */
+  get isCloudUpdating() {
+    return this.mismatch?.kind === 'updateHost' && this.cloudHosting !== null
+  }
+
   get mismatch(): VersionMismatch | null {
     if (!this.hostVersion) return null
     const found = checkVersions(this.appVersion, this.hostVersion.version, this.hostVersion.minApp)
@@ -161,6 +265,12 @@ export class BotMirror extends Observable {
     return this.hostVersion !== null && !isBelow(this.hostVersion.version, LEAD_CHOICE_HOST)
   }
 
+  /** The user names this computer here, on a host that takes it: a cloud computer is named in Codync Cloud. */
+  get canRename() {
+    return this.connection.kind === 'online' && this.hello?.device !== 'cloud'
+      && this.hostVersion !== null && !isBelow(this.hostVersion.version, COMPUTER_NAME_HOST)
+  }
+
   /** What the update notice offers while this computer is behind this app. */
   get hostUpdateOffer(): HostUpdateOffer {
     return offerHostUpdate(this.hostUpdate, this.hello?.canUpdate === true)
@@ -170,7 +280,7 @@ export class BotMirror extends Observable {
   hostVersionLine(now = Date.now()): HostVersionLine | null {
     if (!this.hello) return null
     return hostVersionLine(this.hello.version, this.hello.latestVersion, this.mismatch,
-      offerHostUpdate(this.hostUpdate, this.hello.canUpdate === true, now), this.hostName, this.hello.os)
+      offerHostUpdate(this.hostUpdate, this.hello.canUpdate === true, now), this.hostName, this.hello.os, this.cloudHosting !== null)
   }
 
   /** Out of reach while an update asked from here installs: the computer restarts on its own, so it
@@ -196,7 +306,12 @@ export class BotMirror extends Observable {
   }
 
   get hiddenBots(): Bot[] {
-    return [...this.bots.values()].filter((b) => b.hidden).sort((a, b) => a.name.localeCompare(b.name))
+    return [...this.bots.values()].filter((b) => b.hidden && !b.plain).sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  /** The computer's box for threads without a bot, once the first one started. */
+  get plainBox(): Bot | undefined {
+    return [...this.bots.values()].find((b) => b.plain)
   }
 
   backendName(id: string) {
@@ -214,8 +329,9 @@ export class BotMirror extends Observable {
     return list ? withoutRemoved(list) : []
   }
 
+  /** Not while everything is fetched again (`refetchAll`): a page would sit below entries about to go. */
   canLoadOlder(botId: string) {
-    return canLoadHistory(this.allEntries(botId), this.historyComplete.has(botId))
+    return !this.refetched && canLoadHistory(this.allEntries(botId), this.historyComplete.has(botId))
   }
 
   members(group: Bot) {
@@ -228,9 +344,11 @@ export class BotMirror extends Observable {
   }
 
   get connectionLabel() {
+    if (this.isWaking) return 'Waking the computer…'
+    if (this.isAsleep) return 'Sleeping'
     switch (this.shownConnection.kind) {
       case 'online':
-        return this.mismatch ? 'Needs update' : 'Connected'
+        return this.isCloudUpdating ? 'Updating…' : this.mismatch ? 'Needs update' : 'Connected'
       case 'connecting':
         return 'Connecting…'
       case 'computerOffline':
@@ -252,6 +370,7 @@ export class BotMirror extends Observable {
   }
 
   protected upsert(e: Entry) {
+    this.refetched?.add(e.id)
     const list = [...(this.entries.get(e.botId) ?? [])]
     const i = list.findIndex((x) => x.id === e.id)
     if (i >= 0) {
@@ -275,13 +394,112 @@ export class BotMirror extends Observable {
     this.entries.set(e.botId, list)
   }
 
+  /** Holds a thread's transcript from now until the returned function is called: its details are open. */
+  watchThread(threadId: string): () => void {
+    return this.threadTranscripts.watch(threadId)
+  }
+
+  /** A watched thread's transcript, oldest first. */
+  threadEntriesOf(threadId: string): Entry[] {
+    return this.threadTranscripts.of(threadId)
+  }
+
+  /** More of a thread's transcript (fetched, or a live `threadEntry`). */
+  protected mergeThread(threadId: string, entries: Entry[]) {
+    this.threadTranscripts.merge(threadId, entries)
+  }
+
   setError(message: string | null) {
+    this.quietError = false
     this.lastError = message
     this.changed()
   }
 
+  /** The open workflow. Dirty flips do not re-render the rest of the window. */
+  setWorkflowSession(session: { id: string; dirty: boolean; runId: string | null; followLive: boolean } | null) {
+    const idChanged = this.workflowSession?.id !== session?.id
+    this.workflowSession = session
+    if (idChanged) this.changed()
+  }
+
+  upsertWorkflow(workflow: WorkflowSummary) {
+    const summary = { id: workflow.id, title: workflow.title, revision: workflow.revision, enabled: workflow.enabled, updatedAt: workflow.updatedAt, running: workflow.running, lastRun: workflow.lastRun }
+    this.workflows = [summary, ...this.workflows.filter((item) => item.id !== workflow.id)].sort((a, b) => b.updatedAt - a.updatedAt)
+    this.changed()
+  }
+
+  removeWorkflow(id: string) {
+    this.workflows = this.workflows.filter((item) => item.id !== id)
+    this.changed()
+  }
+
+  clearWorkflowDeleted() {
+    this.workflowDeleted = null
+  }
+
+  /** The detail the open canvas already applied. Does not count as a remote graph change. */
+  rememberWorkflowDetail(workflow: WorkflowDetail) {
+    this.workflowDetail = workflow
+    this.changed()
+  }
+
+  /** A host without the workflow methods hides the entry and keeps the sentence off the generic dialog. */
+  reportWorkflowFailure(error: unknown) {
+    if (!(error instanceof HostError) || error.message !== 'unknown method') {
+      console.error('workflow', error)
+      return false
+    }
+    this.workflowMethodMissing = true
+    this.quietError = true
+    this.lastError = error.message
+    this.workflows = []
+    this.changed()
+    return true
+  }
+
+  protected resetWorkflowMirror() {
+    this.workflows = []
+    this.workflowMethodMissing = false
+    this.workflowSession = null
+    this.workflowDetail = null
+    this.workflowRun = null
+    this.workflowSoloStep = null
+    this.workflowStepMissing = false
+    this.workflowDeleted = null
+    if (this.quietError) {
+      this.quietError = false
+      this.lastError = null
+    }
+  }
+
+  /** Where the installs stand now; answers whether one of them just finished, so the agent list is read again. */
+  protected applyAgentSetups(next: AgentSetup[]): boolean {
+    const noticed = changedToNotice(this.agentSetups, next)
+    const kept = this.setupNotices.filter((n) => next.some((s) => s.term === n.term && s.state === n.state))
+    this.setupNotices = [...kept.filter((n) => !noticed.some((s) => s.term === n.term)), ...noticed]
+    this.agentSetups = next
+    this.changed()
+    return noticed.some((s) => s.state === 'done' || s.state === 'failed')
+  }
+
+  /** The installs as a new stream finds them: no news, and a notice whose run moved on while away goes. */
+  protected resyncAgentSetups(next: AgentSetup[]) {
+    this.setupNotices = this.setupNotices.filter((n) => next.some((s) => s.term === n.term && s.state === n.state))
+    this.agentSetups = next
+  }
+
+  /** An install ended: what is on the computer changed. */
+  protected setupFinished() {}
+
+  /** The user saw how install `term` went (opened it, or put the notice away). */
+  dismissSetupNotice(term: string) {
+    this.setupNotices = this.setupNotices.filter((n) => n.term !== term)
+    this.changed()
+  }
+
+  /** The view as the host sends it, its access rules read once here (`readAccessGroups`). */
   setNetwork(network: NetworkView | null) {
-    this.network = network
+    this.network = network?.accessRules === undefined ? network : { ...network, accessRules: readAccessGroups(network.accessRules) }
     this.changed()
   }
 
@@ -307,9 +525,11 @@ export class BotMirror extends Observable {
       this.cacheStamp = cache.stamp ?? ''
       this.hostId = cache.hostId ?? null
       this.rev = cache.rev
-      this.bots = new Map(cache.bots.map((b) => [b.id, b]))
+      // A copy cached by an older app lacks the fields added since. One from before 2.51.0 has the old names
+      // (hosts before 2.51.0: `fromOld…` goes when MIN_HOST reaches 2.51.0).
+      this.bots = new Map(cache.bots.map((b) => [b.id, normalizeBot(fromOldBot(b) as Bot)]))
       const grouped = new Map<string, Entry[]>()
-      for (const e of cache.entries) grouped.set(e.botId, [...(grouped.get(e.botId) ?? []), e])
+      for (const e of cache.entries.map(fromOldEntry)) grouped.set(e.botId, [...(grouped.get(e.botId) ?? []), e])
       this.entries = grouped
     } catch {}
   }
@@ -328,8 +548,11 @@ export class BotMirror extends Observable {
       kept.push(...list.filter((e) => !e.id.startsWith('local-')).slice(-200))
       kept.push(...list.filter((e) => e.id.startsWith('local-') && e.data.status === 'failed'))
     }
-    const bots = [...this.bots.values()].map(({ customIcon: _image, ...bot }) => bot)
-    const cache = { stamp: `${this.appVersion}/${this.hello?.version ?? ''}`, hostId: this.hostId, rev: this.rev, bots, entries: kept }
+    // In the host's shape, since loading reads the cache as the host's bots.
+    const bots = [...this.bots.values()].map(({ customIcon: _image, ...bot }) => ({ ...bot, maxThreads: wireMaxThreads(bot.maxThreads) }))
+    // Saved partway through a refetch, the cache says so: the next launch begins it again.
+    const stamp = this.refetched ? '' : this.cacheStamp ?? ''
+    const cache = { stamp, hostId: this.hostId, rev: this.rev, bots, entries: kept }
     try {
       localStorage.setItem(this.cacheKey, JSON.stringify(cache))
     } catch {}

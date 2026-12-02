@@ -1,17 +1,26 @@
 //! The composer's `/` commands, listed while the draft is just `/partial`: Fast mode runs here
 //! (`updateBot`); a skill fills in `/<id> `, which the host turns into "read this skill first"
-//! (`market::expand_command`). A group offers the same, over its members.
+//! (`market::expand_command`). A group offers the same, over its members. A bot's own chat also lists its agent's
+//! commands (`agentCommands`), which fill in `/<name> ` and go to the agent as typed.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::json;
 
 use super::{After, App, Bot, Editor};
 
+/// The first host that answers `/side` off to the side; an older one would run it as a turn of the bot's.
+const SIDE_SINCE: &str = "2.55.0";
+
 /// What picking a command does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlashAction {
     Fast,
+    DevServers,
+    /// A read-only question answered from the chat so far (`chat::side`), filled in as `/side `.
+    Side,
     Skill,
+    /// One of the agent's own commands; `title` names the agent.
+    Agent,
 }
 
 /// A command the list offers.
@@ -27,9 +36,12 @@ impl SlashCommand {
     /// The row's text after `/name`.
     pub fn about(&self) -> String {
         match self.action {
-            SlashAction::Skill if self.detail.is_empty() => self.title.clone(),
+            SlashAction::Skill | SlashAction::Agent if self.detail.is_empty() => self.title.clone(),
             SlashAction::Skill => self.detail.replace('\n', " "),
-            SlashAction::Fast => format!("{} · {}", self.title, self.detail),
+            SlashAction::Agent => format!("{} · {}", self.title, self.detail.replace('\n', " ")),
+            SlashAction::Fast | SlashAction::DevServers | SlashAction::Side => {
+                format!("{} · {}", self.title, self.detail)
+            }
         }
     }
 }
@@ -50,11 +62,33 @@ impl App {
     fn built_in(&self) -> Vec<SlashCommand> {
         let bots = self.fast_bots();
         let detail = match bots.as_slice() {
-            [] => return vec![],
-            [bot] if self.bot().is_some_and(|b| !b.group) => bot.fast_detail(),
-            _ => group_fast_detail(&bots),
+            [] => None,
+            [bot] if self.bot().is_some_and(|b| !b.group) => Some(bot.fast_detail()),
+            _ => Some(group_fast_detail(&bots)),
         };
-        vec![SlashCommand { name: "fast".into(), title: "Fast mode".into(), detail, action: SlashAction::Fast }]
+        let fast = detail.map(|detail| SlashCommand {
+            name: "fast".into(),
+            title: "Fast mode".into(),
+            detail,
+            action: SlashAction::Fast,
+        });
+        let servers = self.bot().filter(|bot| !bot.dev_servers.is_empty()).map(|bot| SlashCommand {
+            name: "servers".into(),
+            title: "Dev servers".into(),
+            detail: bot.dev_servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>().join(", "),
+            action: SlashAction::DevServers,
+        });
+        let side =
+            self.bot().filter(|bot| !bot.group && crate::compat::at_least(&self.host_version, SIDE_SINCE)).map(|_| {
+                SlashCommand {
+                    name: "side".into(),
+                    title: "Side question".into(),
+                    detail: "Ask one question about the chat so far, without tools or a new turn (Claude Code bots)"
+                        .into(),
+                    action: SlashAction::Side,
+                }
+            });
+        fast.into_iter().chain(servers).chain(side).collect()
     }
 
     /// Built-in commands, then the skills the bot (or any member of a group) has on, whose name
@@ -73,10 +107,24 @@ impl App {
                 action: SlashAction::Skill,
             })
         });
+        let agent = self.bot().filter(|b| !b.group).into_iter().flat_map(|bot| {
+            let named = self.agent_name(bot.agent_step.as_deref().unwrap_or(&bot.backend));
+            bot.agent_commands.iter().map(move |(name, detail)| SlashCommand {
+                name: name.clone(),
+                title: named.clone(),
+                detail: detail.clone(),
+                action: SlashAction::Agent,
+            })
+        });
         self.built_in()
             .into_iter()
             .chain(skills)
-            .filter(|c| c.name.contains(&query) || c.title.to_lowercase().contains(&query))
+            .chain(agent)
+            .filter(|c| {
+                // An agent command's title is its agent's name, which would match every one of them.
+                c.name.to_lowercase().contains(&query)
+                    || (c.action != SlashAction::Agent && c.title.to_lowercase().contains(&query))
+            })
             .collect()
     }
 
@@ -101,7 +149,8 @@ impl App {
             KeyCode::Up => self.slash_pick = (typed, (sel + n - 1) % n),
             KeyCode::Tab | KeyCode::Enter => {
                 let picked = &commands[sel];
-                if k.code == KeyCode::Enter && picked.action == SlashAction::Skill && typed[1..] == picked.name {
+                let fills = matches!(picked.action, SlashAction::Skill | SlashAction::Agent);
+                if k.code == KeyCode::Enter && fills && typed[1..] == picked.name {
                     return false;
                 }
                 self.run_slash(picked);
@@ -132,7 +181,11 @@ impl App {
                 self.flash(if on { "Fast mode off" } else { "Fast mode on" });
                 String::new()
             }
-            SlashAction::Skill => format!("/{} ", command.name),
+            SlashAction::DevServers => {
+                self.open_dev_servers();
+                String::new()
+            }
+            SlashAction::Skill | SlashAction::Agent | SlashAction::Side => format!("/{} ", command.name),
         };
         if let Some(key) = self.selected.clone() {
             self.drafts.insert(key, Editor::with(&fill));
@@ -189,14 +242,14 @@ mod tests {
         let mut app =
             app_with(&json!({"id": "b", "name": "Bot", "skills": ["pdf", "docx"], "fastModeSupport": "offered"}));
         app.drafts.insert("b".into(), super::Editor::with("/"));
-        assert_eq!(names(&app), ["fast", "pdf", "docx"], "only skills the bot has on");
+        assert_eq!(names(&app), ["fast", "side", "pdf", "docx"], "only skills the bot has on");
         app.drafts.insert("b".into(), super::Editor::with("/new"));
-        assert!(names(&app).is_empty(), "no command for a new session");
+        assert!(names(&app).is_empty(), "a new session is in the ^k menu");
         app.bots.get_mut("b").expect("the bot").fast_support = "unknown".into();
         app.drafts.insert("b".into(), super::Editor::with("/"));
-        assert_eq!(names(&app), ["fast", "pdf", "docx"], "offered until the agent says otherwise");
+        assert_eq!(names(&app), ["fast", "side", "pdf", "docx"], "offered until the agent says otherwise");
         app.bots.get_mut("b").expect("the bot").fast_support = "unsupported".into();
-        assert_eq!(names(&app), ["pdf", "docx"], "no Fast mode on offer");
+        assert_eq!(names(&app), ["side", "pdf", "docx"], "no Fast mode on offer");
     }
 
     #[tokio::test]
@@ -204,7 +257,7 @@ mod tests {
         let mut app = app_with(&json!({"id": "b", "name": "Bot", "skills": ["pdf"], "fastModeSupport": "offered"}));
         app.drafts.insert("b".into(), super::Editor::with("/"));
         assert!(app.slash_key(key(KeyCode::Up)), "up wraps to the last row");
-        assert_eq!(app.slash_selected(2), 1);
+        assert_eq!(app.slash_selected(3), 2);
         assert!(app.slash_key(key(KeyCode::Enter)), "Return on a skill fills it in");
         assert_eq!(app.draft().text, "/pdf ");
         assert!(names(&app).is_empty(), "the list closes once the name is done");
@@ -213,6 +266,26 @@ mod tests {
         app.drafts.insert("b".into(), super::Editor::with("/fa"));
         assert!(app.slash_key(key(KeyCode::Tab)), "a built-in command runs");
         assert_eq!(app.draft().text, "", "and the draft clears");
+    }
+
+    #[tokio::test]
+    async fn the_agents_own_commands_follow_the_skills_and_fill_in() {
+        let commands = json!([{"name": "review", "description": "Review the changes"}, {"name": "compact"},
+            {"name": "plan", "description": "", "hint": "what to plan"}]);
+        let mut app = app_with(
+            &json!({"id": "b", "name": "Bot", "backend": "custom", "skills": ["pdf"], "fastModeSupport": "unsupported", "agentCommands": commands}),
+        );
+        app.drafts.insert("b".into(), super::Editor::with("/"));
+        assert_eq!(names(&app), ["side", "pdf", "review", "compact", "plan"]);
+        let about: Vec<String> = app.slash_commands().iter().skip(2).map(super::SlashCommand::about).collect();
+        assert_eq!(about, ["custom · Review the changes", "custom", "custom · what to plan"], "marked with the agent");
+        app.drafts.insert("b".into(), super::Editor::with("/cust"));
+        assert!(names(&app).is_empty(), "the agent's name isn't a command's");
+        app.drafts.insert("b".into(), super::Editor::with("/rev"));
+        assert!(app.slash_key(key(KeyCode::Enter)), "Return fills it in");
+        assert_eq!(app.draft().text, "/review ");
+        app.drafts.insert("b".into(), super::Editor::with("/review"));
+        assert!(!app.slash_key(key(KeyCode::Enter)), "a command already typed out sends");
     }
 
     #[tokio::test]
@@ -250,10 +323,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn servers_opens_the_sheet_only_while_the_bot_has_some() {
+        let mut app = app_with(&json!({"id": "b", "name": "Bot", "devServers": []}));
+        assert!(!names(&app).contains(&"servers".to_owned()));
+        assert!(!app.built_in_command("/servers"), "reaches the agent as typed");
+        assert!(app.overlays.is_empty());
+
+        let server = json!({"id": "a", "name": "web", "status": "running", "ports": [], "managed": true});
+        let mut app = app_with(&json!({"id": "b", "name": "Bot", "devServers": [server]}));
+        app.drafts.insert("b".into(), super::Editor::with("/"));
+        assert!(names(&app).contains(&"servers".to_owned()));
+        assert!(!app.built_in_command("/servers now"), "only the bare command");
+        assert!(app.built_in_command("/servers"));
+        assert!(matches!(app.overlays.last(), Some(super::super::Overlay::DevServers(_))));
+    }
+
+    #[tokio::test]
     async fn sending_just_a_built_in_command_runs_it() {
         let mut app = app_with(&json!({"id": "b", "name": "Bot", "fastModeSupport": "offered"}));
         assert!(!app.built_in_command("/fast please"), "only the bare command");
         assert!(!app.built_in_command("/new"), "reaches the agent as typed");
+        app.drafts.insert("b".into(), super::Editor::with("/si"));
+        assert!(app.slash_commands().iter().any(|c| c.name == "side"), "a side question is listed");
+        assert!(app.built_in_command("/side"), "a bare /side fills in the question");
+        assert_eq!(app.draft().text, "/side ");
+        app.host_version = "2.54.0".into();
+        assert!(!app.built_in_command("/side"), "an older host would run it as a turn");
         assert!(app.built_in_command("/fast"));
         app.bots.get_mut("b").expect("the bot").fast_support = "unsupported".into();
         assert!(!app.built_in_command("/fast"), "without Fast mode it reaches the agent");

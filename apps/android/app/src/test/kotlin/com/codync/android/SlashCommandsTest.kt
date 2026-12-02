@@ -1,5 +1,7 @@
 package com.codync.android
 
+import com.codync.android.core.AgentCommand
+import com.codync.android.core.AgentStep
 import com.codync.android.core.Bot
 import com.codync.android.core.FastModeState
 import com.codync.android.core.GroupFastMode
@@ -14,9 +16,31 @@ class SlashCommandsTest {
         assertNull(SlashCommands.query("hi /new"))
         val bot = Bot("b", "Bot", skills = listOf("review"))
         val skills = listOf(InstalledSkill("review", "Review", "Reads diffs", "src", "/p"), InstalledSkill("other", "Other", "", "src", "/q"))
-        assertEquals(listOf("review"), SlashCommands.list(bot, "", skills).map { it.name }.filter { it != "fast" })
+        assertEquals(listOf("side", "review"), SlashCommands.list(bot, "", skills).map { it.name }.filter { it != "fast" })
+        assertTrue("a bare /side fills in the question", SlashCommands.builtIn(bot, "/side")!!.fills)
+        assertNull("an older host would run it as a turn", SlashCommands.builtIn(bot, "/side", hostVersion = "2.54.0"))
+        assertTrue(SlashCommands.list(bot, "side", skills, hostVersion = "2.54.0").none { it.name == "side" })
         assertNull("a new session is in the bot's menu", SlashCommands.builtIn(bot, " /new "))
         assertTrue(SlashCommands.list(Bot("g", "Team", kind = "group"), "", skills).isEmpty())
+    }
+
+    @Test fun `a bot's agent commands follow its skills, matched by name, and fill in`() {
+        val commands = listOf(AgentCommand("review", "Review the changes"), AgentCommand("compact", hint = "what to keep"))
+        val skills = listOf(InstalledSkill("pdf", "PDF", "", "src", "/p"))
+        val claude = Bot("b", "Bot", backend = "claude", skills = listOf("pdf"), fastModeSupport = "unsupported", agentCommands = commands)
+        val list = SlashCommands.list(claude, "", skills)
+        assertEquals(listOf("side", "pdf", "review", "compact"), list.map { it.name })
+        assertEquals("claude", list[2].agent)
+        assertTrue(list[2].fills)
+        assertEquals("the hint stands in for a missing description", "what to keep", list[3].detail)
+        assertEquals(listOf("review"), SlashCommands.list(claude, "rev", skills).map { it.name })
+        val onFallback = claude.copy(agentStep = AgentStep(step = 1, agent = "codex"))
+        assertEquals("codex", SlashCommands.list(onFallback, "rev", skills).single().agent)
+        val groups = SlashCommands.groups(list)
+        assertEquals("Codync's, then the agent's", listOf(null, "claude"), groups.map { it.first })
+        assertEquals(listOf(listOf("side", "pdf"), listOf("review", "compact")), groups.map { g -> g.second.map { it.name } })
+        val group = Bot("g", "Team", kind = "group", members = listOf("b"), agentCommands = commands)
+        assertEquals("a group has no agent of its own", listOf("pdf"), SlashCommands.list(group, "", skills, listOf(claude)).map { it.name })
     }
 
     @Test fun `a group lists its members' Fast mode and the union of their skills`() {
@@ -49,9 +73,15 @@ class SlashCommandsTest {
         assertEquals(FastModeState.Off, GroupFastMode(emptyList()).state)
     }
 
-    @Test fun `mentions start after a space and stay short`() {
-        assertEquals("Re", mentionQuery("hi @Re"))
-        assertNull(mentionQuery("mail@host"))
-        assertNull(mentionQuery("@" + "x".repeat(25)))
+    @Test fun `mentions start after a space, stay short, and end with a member's full name`() {
+        val members = listOf(Bot("a", "Alpha"), Bot("t", "Alpha Two"))
+        assertEquals("", mentionQuery("@", members))
+        assertEquals("Re", mentionQuery("hi @Re", members))
+        assertNull(mentionQuery("mail@host", members))
+        assertNull(mentionQuery("@" + "x".repeat(25), members))
+        assertNull(mentionQuery("@Alpha\nnext", members))
+        assertNull("an @ and a space is ordinary text", mentionQuery("meet @ home", members))
+        assertNull(mentionQuery("@alpha ", members))
+        assertEquals("a longer name can still be typed", "Alpha T", mentionQuery("@Alpha T", members))
     }
 }

@@ -1,6 +1,7 @@
 //! The roster as shown: its order and its lines (pinned bots, then each section under its label,
 //! sorted by name, then bots in none), and moving through it.
 
+use crate::hub::Dot;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
@@ -8,8 +9,8 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde_json::json;
 
 use super::super::l10n::{fill, tr};
-use super::super::manage::{Submit, section_fields};
-use super::{After, App, Bot, Click, Overlay};
+use super::super::manage::{Submit, name_fields};
+use super::{After, App, Bot, Click, Confirm, ConfirmAct, Overlay};
 
 /// The first host with roster sections (`section`, `renameSection`).
 const SECTIONS_SINCE: &str = "2.32.0";
@@ -20,12 +21,12 @@ const LEAD_CHOICE_SINCE: &str = "2.33.0";
 pub enum RosterLine<'a> {
     /// `PINNED` above the pinned bots, `BOTS` above the bots in no section.
     Label(&'static str),
-    /// A section's label: how many bots it holds, their unread messages (shown while folded) and the
-    /// first of them, which the cursor lands on while it is folded.
+    /// A section's label: how many bots it holds, the highest dot among them (shown while folded), and the first
+    /// of them, which the cursor lands on while it is folded.
     Section {
         name: &'a str,
         bots: usize,
-        unread: i64,
+        dot: Option<Dot>,
         folded: bool,
         first: &'a Bot,
     },
@@ -78,7 +79,7 @@ pub fn roster_lines<'a>(roster: &[&'a Bot], folded: &HashSet<String>) -> Vec<Ros
                     RosterLine::Section {
                         name,
                         bots: members.len(),
-                        unread: members.iter().map(|m| m.unread).sum(),
+                        dot: members.iter().filter_map(|m| m.dot).min(),
                         folded: folded.contains(name),
                         first: b,
                     }
@@ -223,6 +224,23 @@ impl App {
         }
     }
 
+    /// ^k "New session for this bot…": once confirmed, its agent starts over with a fresh context; the chat stays.
+    pub(super) fn ask_new_session(&mut self) {
+        let Some(b) = self.bot() else { return };
+        if b.group {
+            self.flash("A group has no session of its own");
+            return;
+        }
+        let c = Confirm {
+            title: tr("Start a new session?").into_owned(),
+            detail: "The agent forgets this conversation's context.".into(),
+            note: "The transcript stays here.".into(),
+            button: "New session",
+            act: ConfirmAct::NewSession(b.id.clone()),
+        };
+        self.overlays.push(Overlay::Confirm(c));
+    }
+
     /// `w`: "Move to section" for the selected bot: one of the sections, a new name, or empty for none.
     pub(super) fn ask_section(&mut self) {
         if self.bot().is_none() || !self.sections_supported() {
@@ -235,7 +253,14 @@ impl App {
         if !names.is_empty() {
             note.push_str(&tr(" Sections: {list}").replace("{list}", &names.join(", ")));
         }
-        let fields = section_fields("Move to section", note, bot.section.as_deref(), Submit::Section(bot.id.clone()));
+        let fields = name_fields(
+            "Move to section",
+            note,
+            "Section",
+            "Section name",
+            bot.section.as_deref(),
+            Submit::Section(bot.id.clone()),
+        );
         self.overlays.push(Overlay::Fields(Box::new(fields)));
     }
 
@@ -250,7 +275,14 @@ impl App {
             return;
         };
         let note = "Empty removes the section; its bots stay. A name in use merges them.".to_owned();
-        let fields = section_fields("Rename section", note, Some(name.as_str()), Submit::RenameSection(name.clone()));
+        let fields = name_fields(
+            "Rename section",
+            note,
+            "Section",
+            "Section name",
+            Some(name.as_str()),
+            Submit::RenameSection(name.clone()),
+        );
         self.overlays.push(Overlay::Fields(Box::new(fields)));
     }
 
@@ -281,15 +313,18 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Bot, Click, Overlay, test_app};
+    use super::super::super::net::Client;
+    use super::super::{Bot, Click, Overlay, next_request, recording_host, test_app};
     use super::{App, NOT_IN_A_SECTION, RosterLine, cursor_line, rename_fold, roster_lines, section_key};
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
     use serde_json::json;
     use std::collections::HashSet;
 
     fn add(app: &mut App, id: &str, pinned: bool, section: Option<&str>, last_at: i64, unread: i64) {
-        let v = json!({"id": id, "pinned": pinned, "section": section, "lastAt": last_at, "unread": unread});
+        let dot = (unread > 0).then_some("unread");
+        let v =
+            json!({"id": id, "pinned": pinned, "section": section, "lastAt": last_at, "unread": unread, "dot": dot});
         app.bots.insert(id.into(), Bot::parse(&v).expect("a bot with an id parses"));
     }
 
@@ -300,7 +335,7 @@ mod tests {
             .map(|line| match line {
                 RosterLine::Label(l) => (*l).to_owned(),
                 RosterLine::Section { name, bots, folded: false, .. } => format!("▾ {name} ({bots})"),
-                RosterLine::Section { name, bots, unread, .. } => format!("▸ {name} ({bots}) {unread}"),
+                RosterLine::Section { name, bots, dot, .. } => format!("▸ {name} ({bots}) {dot:?}"),
                 RosterLine::Bot(b) => b.id.clone(),
             })
             .collect()
@@ -321,7 +356,31 @@ mod tests {
         // "home" before "Work": case doesn't count; the pinned bot stays on top and out of Work.
         assert_eq!(shown(&app), ["PINNED", "p", "▾ home (1)", "h", "▾ Work (2)", "w1", "w2", "BOTS", "x"]);
         app.folded.insert("Work".into());
-        assert_eq!(shown(&app), ["PINNED", "p", "▾ home (1)", "h", "▸ Work (2) 3", "BOTS", "x"]);
+        // Folded, it shows the highest dot among its bots, never a count.
+        assert_eq!(shown(&app), ["PINNED", "p", "▾ home (1)", "h", "▸ Work (2) Some(Unread)", "BOTS", "x"]);
+    }
+
+    #[tokio::test]
+    async fn only_a_bot_starts_a_new_session_once_confirmed() {
+        let (base, mut requests) = recording_host().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Client::new(&base, Some("token")), tx, String::new());
+        add(&mut app, "b", false, None, 1, 0);
+        let group = json!({"id": "g", "kind": "group", "lastAt": 0});
+        app.bots.insert("g".into(), Bot::parse(&group).expect("a group with an id parses"));
+        app.selected = Some("b".into());
+        app.ask_new_session();
+        assert!(
+            matches!(app.overlays.last(), Some(Overlay::Confirm(c)) if matches!(&c.act, super::ConfirmAct::NewSession(id) if id == "b"))
+        );
+        app.overlay_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let sent = next_request(&mut requests).await;
+        assert!(sent.starts_with("POST /api/newSession") && sent.contains(r#""botId":"b""#), "{sent}");
+        assert!(app.overlays.is_empty(), "confirming closes it");
+        app.selected = Some("g".into());
+        app.ask_new_session();
+        assert!(app.overlays.is_empty(), "a group has no session of its own");
+        assert_eq!(app.hint.as_ref().map(|(s, _)| s.as_str()), Some("A group has no session of its own"));
     }
 
     #[tokio::test]

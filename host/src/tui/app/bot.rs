@@ -1,5 +1,7 @@
 //! A bot as the host sends it (`Bot::parse`), and the models its agent offers.
 
+use crate::hub::Dot;
+use crate::store::Badge;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -8,6 +10,7 @@ use crate::agent::fallback::Reason;
 
 use super::model::{Mark, Status};
 use super::tilde;
+use super::work::{self, WorkTask};
 
 /// The harness's own memory as the bot's Memory screen shows it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,10 +30,12 @@ pub struct Bot {
     pub color: String,
     pub shape: String,
     pub backend: String,
+    /// The login profile it runs on; none for the computer's own sign-in.
+    pub login_profile: Option<String>,
     pub cwd: String,
     pub managed_workspace: bool,
     pub auto: bool,
-    /// The agent mode it works in (`agent::modes`); none for the agent's default.
+    /// The agent mode it works in (`codync_agent::modes`); none for the agent's default.
     pub mode: Option<String>,
     pub model: Option<String>,
     /// The model's own settings (effort, fast…): option id → value.
@@ -60,20 +65,38 @@ pub struct Bot {
     pub created_at: i64,
     /// The harness's own memory beside Codync's; `None` where the screen says nothing about it.
     pub harness_memory: Option<OwnMemory>,
+    /// When Codync summarizes its chat; `None` where it doesn't.
+    pub compaction: Option<codync_mem::compaction::Threshold>,
+    /// The sizes it may take; `None` until the agent has told its window.
+    pub compaction_sizes: Option<codync_mem::compaction::Sizes>,
     /// Agents that carry on, in order, when its own can't answer (`agent::fallback`).
     pub fallbacks: Vec<crate::store::Fallback>,
     /// The bot may set its own fallbacks.
     pub self_fallbacks: bool,
+    /// Advisor mode: the agent its threads run on; `None`: off.
+    pub thread_agent: Option<crate::store::Fallback>,
+    /// The threads' fallbacks; `None`: the host has no Advisor mode.
+    pub thread_fallbacks: Option<Vec<crate::store::Fallback>>,
     /// The fallback agent it's on now; `None` on its own.
     pub agent_step: Option<String>,
+    /// The login profile of that agent the step runs on; `None`: its default one.
+    pub step_login_profile: Option<String>,
     /// Agents of its chain resting now.
     pub resting: Vec<Rest>,
+    /// What it keeps running.
+    pub dev_servers: Vec<super::super::manage::DevServer>,
     pub connectors: Vec<String>,
     pub skills: Vec<String>,
+    /// The `/` commands of the agent it runs on now, as `(name, description)`.
+    pub agent_commands: Vec<(String, String)>,
     pub status: Status,
     pub activity: String,
     pub started_at: Option<i64>,
     pub unread: i64,
+    /// How many of `unread` are cards waiting on the user.
+    pub waiting: i64,
+    /// The one mark its row shows: amber while a card waits, else white while something is unread.
+    pub dot: Option<Dot>,
     pub last_message: String,
     pub last_at: i64,
     /// A group chat: several bots and the user, no agent of its own.
@@ -81,14 +104,52 @@ pub struct Bot {
     pub members: Vec<String>,
     /// Where the running turn talks: a chat (`None` = its own).
     pub working_chat: Option<String>,
+    /// Its event box: the working tasks, then the waiting in the order they will be taken, then those ended in the
+    /// last day. Its own `status` stays the chat's.
+    pub work: Vec<WorkTask>,
+    /// The most threads it runs at once; `None` from a host before the box.
+    pub max_threads: Option<work::Threads>,
+    /// How it stands outside its chat (`bot.outside.status`); `None` from a host before it.
+    pub outside: Option<Status>,
+    /// A thread that starts beside another in the same git repository gets a worktree of its own; `None` from a host
+    /// before worktrees.
+    pub thread_worktrees: Option<bool>,
+    /// One thread at a time near its agent's usage limit (`slowNearLimit`); `None` from a host without the setting.
+    pub slow_near_limit: Option<bool>,
+    /// Its folder is in a git repository: where `thread_worktrees` matters.
+    pub git_repo: bool,
+    /// The host can run git; true from a host that doesn't say.
+    pub git_installed: bool,
+    /// The folders its threads work in, the first its default (`hello.projects`); `cwd` is then always its home.
+    pub projects: Vec<String>,
+    /// Which of `projects` is in a git repository, in the same order.
+    pub project_git_repos: Vec<bool>,
+    /// When a thread gets a worktree of its own; `None` from a host before projects.
+    pub worktree_mode: Option<crate::store::WorktreeMode>,
+    /// Per git project, the folders linked into each of its new worktrees (`hello.worktreeFill`).
+    pub shared_folders: BTreeMap<String, Vec<String>>,
 }
 
-/// An agent of a bot's chain that rests (`agent::fallback::resting`) until `until` (epoch ms).
+/// A login of a bot's chain (an agent on one of its login profiles, or none: its default one) that rests
+/// (`agent::fallback::resting`) until `until` (epoch ms).
 #[derive(Deserialize, Clone, Debug)]
 pub struct Rest {
     pub agent: String,
+    #[serde(default, rename = "loginProfile")]
+    pub login_profile: Option<String>,
     pub until: i64,
     pub reason: Reason,
+}
+
+/// A status as the wire names it; none for one this terminal doesn't know.
+fn status(v: &Value) -> Option<Status> {
+    match v.as_str()? {
+        "idle" => Some(Status::Idle),
+        "working" => Some(Status::Working),
+        "needsInput" => Some(Status::NeedsInput),
+        "error" => Some(Status::Error),
+        _ => None,
+    }
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -109,6 +170,27 @@ pub struct ModelOption {
     pub name: String,
     pub values: Vec<(String, String)>,
     pub default: Option<String>,
+    /// The effort (`kind: "reasoning"` or a conventional effort id): it always names a level, as on the phones and the
+    /// desktop.
+    pub reasoning: bool,
+}
+
+impl ModelOption {
+    fn level(&self, id: Option<&str>) -> Option<usize> {
+        id.and_then(|id| self.values.iter().position(|(v, _)| v == id))
+    }
+
+    /// The level the effort shows: the chosen one, else the agent's own, else the middle one.
+    pub fn shown_level(&self, picked: Option<&str>) -> usize {
+        self.level(picked)
+            .or_else(|| self.level(self.default.as_deref()))
+            .unwrap_or(self.values.len().saturating_sub(1) / 2)
+    }
+
+    /// What picking the listed level at `index` saves: no override on the agent's own level, else that level.
+    pub fn selection(&self, index: usize) -> Option<&str> {
+        (self.level(self.default.as_deref()) != Some(index)).then(|| self.values[index].0.as_str())
+    }
 }
 
 impl AgentModel {
@@ -121,7 +203,11 @@ impl AgentModel {
         let options = v["options"].as_array().into_iter().flatten().filter_map(|o| {
             let (name, id) = pair(o)?;
             let values = o["values"].as_array()?.iter().filter_map(|v| pair(v).map(|(n, i)| (i, n))).collect();
-            Some(ModelOption { id, name, values, default: o["default"].as_str().map(str::to_owned) })
+            let default = o["default"].as_str().map(str::to_owned);
+            // As the phones' `isReasoning`: Cursor's effort options carry no `kind`, only a conventional id.
+            let reasoning = o["kind"] == "reasoning"
+                || ["effort", "reasoning_effort", "reasoning-effort", "thought_level"].contains(&id.as_str());
+            Some(ModelOption { id, name, values, default, reasoning })
         });
         Some(Self {
             id,
@@ -158,12 +244,26 @@ impl Bot {
         }
     }
 
-    /// Where it works, as the header shows it.
-    pub fn folder(&self, home: &str) -> String {
-        if self.managed_workspace { "personal workspace".to_owned() } else { tilde(&self.cwd, home) }
+    /// Where it works: its default project, else (None) its own folder, else (an older host) its project folder.
+    pub fn work_folder(&self) -> Option<&str> {
+        match self.projects.first() {
+            Some(project) => Some(project),
+            None if self.managed_workspace => None,
+            None => Some(&self.cwd),
+        }
     }
 
-    pub(super) fn parse(v: &Value) -> Option<Self> {
+    /// Where it works, as the header shows it.
+    pub fn folder(&self, home: &str) -> String {
+        self.work_folder().map_or_else(|| "own folder".to_owned(), |folder| tilde(folder, home))
+    }
+
+    /// Whether `project` is one of its projects in a git repository.
+    pub fn git_project(&self, project: &str) -> bool {
+        self.projects.iter().zip(&self.project_git_repos).any(|(p, git)| *git && p == project)
+    }
+
+    pub(in crate::tui) fn parse(v: &Value) -> Option<Self> {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
         Some(Self {
             id: v["id"].as_str()?.to_owned(),
@@ -172,6 +272,7 @@ impl Bot {
             color: v["avatarColor"].as_str().unwrap_or("blue").to_owned(),
             shape: v["avatarShape"].as_str().unwrap_or("blob").to_owned(),
             backend: s("backend"),
+            login_profile: v["loginProfile"].as_str().map(str::to_owned),
             cwd: s("cwd"),
             managed_workspace: v["managedWorkspace"] == true,
             auto: v["permission"] == "auto",
@@ -202,26 +303,60 @@ impl Bot {
                 .as_bool()
                 .map(OwnMemory::Switch)
                 .or_else(|| (v["harnessMemoryShared"] == true).then_some(OwnMemory::Shared)),
+            compaction: serde_json::from_value(v["compaction"].clone()).ok().flatten(),
+            compaction_sizes: serde_json::from_value(v["compactionTokens"].clone()).ok().flatten(),
             fallbacks: serde_json::from_value(v["fallbacks"].clone()).unwrap_or_default(),
             self_fallbacks: v["selfFallbacks"].as_bool().unwrap_or(true),
+            thread_agent: serde_json::from_value(v["threadAgent"].clone()).ok().flatten(),
+            thread_fallbacks: serde_json::from_value(v["threadFallbacks"].clone()).ok(),
             agent_step: v["agentStep"]["agent"].as_str().map(str::to_owned),
+            step_login_profile: v["agentStep"]["loginProfile"].as_str().map(str::to_owned),
             resting: serde_json::from_value(v["resting"].clone()).unwrap_or_default(),
+            dev_servers: serde_json::from_value(v["devServers"].clone()).unwrap_or_default(),
             connectors: strs(&v["connectors"]),
             skills: strs(&v["skills"]),
-            status: match v["status"].as_str() {
-                Some("working") => Status::Working,
-                Some("needsInput") => Status::NeedsInput,
-                Some("error") => Status::Error,
-                _ => Status::Idle,
-            },
+            agent_commands: v["agentCommands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    // What it says it does, else what it takes after its name, as the other apps show.
+                    let about = c["description"].as_str().filter(|d| !d.is_empty()).or(c["hint"].as_str());
+                    Some((c["name"].as_str()?.to_owned(), about.unwrap_or_default().to_owned()))
+                })
+                .collect(),
+            status: status(&v["status"]).unwrap_or(Status::Idle),
+            outside: status(&v["outside"]["status"]),
             activity: s("activity"),
             started_at: v["startedAt"].as_i64(),
             unread: v["unread"].as_i64().unwrap_or(0),
+            waiting: v["waiting"].as_i64().unwrap_or(0),
+            dot: chat_dot(v),
             last_message: s("lastMessage"),
             last_at: v["lastAt"].as_i64().unwrap_or(0),
             group: v["kind"] == "group",
             members: strs(&v["members"]),
             working_chat: v["workingChat"].as_str().map(str::to_owned),
+            work: WorkTask::list(&v["work"]),
+            max_threads: work::Threads::parse(v.get("maxThreads")),
+            thread_worktrees: v["threadWorktrees"].as_bool(),
+            slow_near_limit: v["slowNearLimit"].as_bool(),
+            git_repo: v["gitRepo"] == true,
+            git_installed: v["gitInstalled"] != false,
+            projects: strs(&v["projects"]),
+            project_git_repos: v["projectGitRepos"].as_array().into_iter().flatten().map(|g| *g == true).collect(),
+            worktree_mode: serde_json::from_value(v["worktreeMode"].clone()).ok(),
+            shared_folders: serde_json::from_value(v["sharedFolders"].clone()).unwrap_or_default(),
+        })
+    }
+
+    /// What Settings says under its folder; nothing from a host before worktrees, which doesn't tell.
+    pub fn git_line(&self) -> Option<&'static str> {
+        self.thread_worktrees?;
+        Some(match (self.git_installed, self.git_repo) {
+            (false, _) => "Git isn't installed on this computer",
+            (true, true) => "Git repository",
+            (true, false) => "Not a git repository",
         })
     }
 
@@ -230,9 +365,9 @@ impl Bot {
         u8::from(!self.pinned)
     }
 
-    /// Agent `agent`'s rest, while it lasts at `now`.
-    pub fn rests(&self, agent: &str, now: i64) -> Option<&Rest> {
-        self.resting.iter().find(|r| r.agent == agent && r.until > now)
+    /// The rest of agent `agent` on `login_profile`, while it lasts at `now`.
+    pub fn rests(&self, agent: &str, login_profile: Option<&str>, now: i64) -> Option<&Rest> {
+        self.resting.iter().find(|r| r.agent == agent && r.login_profile.as_deref() == login_profile && r.until > now)
     }
 
     /// A turn is running: working, or waiting on the user.
@@ -250,8 +385,24 @@ impl Bot {
         self.working_chat.as_deref().filter(|c| *c != self.id)
     }
 
+    /// What its chat shows: the chat's own status.
     pub fn mark(&self) -> Mark {
-        match self.status {
+        self.mark_of(self.status)
+    }
+
+    /// What its row in the roster shows: how it stands outside its chat, where its box counts too (it works while
+    /// a task works or waits, and needs you while one waits on a card). The chat's own on a host before `outside`.
+    pub fn roster_mark(&self) -> Mark {
+        self.mark_of(self.outside.unwrap_or(self.status))
+    }
+
+    /// The messages in the badge the user hasn't read: what `markRead` clears (waiting cards stay counted).
+    pub fn unseen(&self) -> i64 {
+        self.unread - self.waiting
+    }
+
+    fn mark_of(&self, status: Status) -> Mark {
+        match status {
             Status::NeedsInput => Mark::Need,
             Status::Error => Mark::Error,
             Status::Working => Mark::Work,
@@ -259,4 +410,13 @@ impl Bot {
             Status::Idle => Mark::Idle,
         }
     }
+}
+
+/// A bot's `dot`; a host from before dots sends none, so it reads from the counts.
+fn chat_dot(v: &Value) -> Option<Dot> {
+    if v.get("dot").is_some() {
+        return serde_json::from_value(v["dot"].clone()).ok().flatten();
+    }
+    let count = |key: &str| v[key].as_i64().unwrap_or(0);
+    Dot::of_chat(Badge { unread: count("unread"), waiting: count("waiting") })
 }

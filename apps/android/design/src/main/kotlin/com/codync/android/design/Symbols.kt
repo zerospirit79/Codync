@@ -6,6 +6,7 @@ import androidx.annotation.DrawableRes
 /** The drawable for an SF Symbol name the iOS app uses, or null when Android has none. */
 @DrawableRes fun symbolRes(name: String): Int? = when (name) {
     "app" -> R.drawable.sf_app
+    "app.dashed" -> R.drawable.sf_app_dashed
     "arrow.clockwise" -> R.drawable.sf_arrow_clockwise
     "arrow.counterclockwise" -> R.drawable.sf_arrow_counterclockwise
     "arrow.down" -> R.drawable.sf_arrow_down
@@ -21,10 +22,14 @@ import androidx.annotation.DrawableRes
     "arrow.right.to.line" -> R.drawable.sf_arrow_right_to_line
     "arrow.triangle.2.circlepath" -> R.drawable.sf_arrow_triangle_2_circlepath
     "arrow.triangle.branch" -> R.drawable.sf_arrow_triangle_branch
+    "arrow.triangle.pull" -> R.drawable.sf_arrow_triangle_pull
     "arrow.turn.down.right" -> R.drawable.sf_arrow_turn_down_right
+    "arrow.turn.right.up" -> R.drawable.sf_arrow_turn_right_up
     "arrow.up" -> R.drawable.sf_arrow_up
     "arrow.up.doc.on.clipboard" -> R.drawable.sf_arrow_up_doc_on_clipboard
+    "arrow.up.left.and.arrow.down.right" -> R.drawable.sf_arrow_up_left_and_arrow_down_right
     "arrow.up.right" -> R.drawable.sf_arrow_up_right
+    "arrow.up.to.line" -> R.drawable.sf_arrow_up_to_line
     "arrowshape.turn.up.left" -> R.drawable.sf_arrowshape_turn_up_left
     "battery.100percent" -> R.drawable.sf_battery_100percent
     "battery.75percent" -> R.drawable.sf_battery_75percent
@@ -38,6 +43,7 @@ import androidx.annotation.DrawableRes
     "bubble.left.and.bubble.right.fill" -> R.drawable.sf_bubble_left_and_bubble_right_fill
     "calendar" -> R.drawable.sf_calendar
     "camera.fill" -> R.drawable.sf_camera_fill
+    "character.cursor.ibeam" -> R.drawable.sf_character_cursor_ibeam
     "chart.bar" -> R.drawable.sf_chart_bar
     "chart.bar.doc.horizontal" -> R.drawable.sf_chart_bar_doc_horizontal
     "checklist" -> R.drawable.sf_checklist
@@ -78,6 +84,7 @@ import androidx.annotation.DrawableRes
     "envelope.fill" -> R.drawable.sf_envelope_fill
     "escape" -> R.drawable.sf_escape
     "exclamationmark" -> R.drawable.sf_exclamationmark
+    "exclamationmark.bubble.fill" -> R.drawable.sf_exclamationmark_bubble_fill
     "exclamationmark.circle" -> R.drawable.sf_exclamationmark_circle
     "exclamationmark.circle.fill" -> R.drawable.sf_exclamationmark_circle_fill
     "exclamationmark.triangle" -> R.drawable.sf_exclamationmark_triangle
@@ -103,6 +110,9 @@ import androidx.annotation.DrawableRes
     "keyboard" -> R.drawable.sf_keyboard
     "keyboard.chevron.compact.down" -> R.drawable.sf_keyboard_chevron_compact_down
     "laptopcomputer" -> R.drawable.sf_laptopcomputer
+    "line.3.horizontal" -> R.drawable.sf_line_3_horizontal
+    "line.3.horizontal.decrease" -> R.drawable.sf_line_3_horizontal_decrease
+    "line.3.horizontal.decrease.circle.fill" -> R.drawable.sf_line_3_horizontal_decrease_circle_fill
     "list.bullet" -> R.drawable.sf_list_bullet
     "list.bullet.rectangle" -> R.drawable.sf_list_bullet_rectangle
     "lock.display" -> R.drawable.sf_lock_display
@@ -118,6 +128,7 @@ import androidx.annotation.DrawableRes
     "mic" -> R.drawable.sf_mic
     "mic.fill" -> R.drawable.sf_mic_fill
     "mic.slash" -> R.drawable.sf_mic_slash
+    "minus" -> R.drawable.sf_minus
     "minus.circle" -> R.drawable.sf_minus_circle
     "moon" -> R.drawable.sf_moon
     "moon.zzz.fill" -> R.drawable.sf_moon_zzz_fill
@@ -128,6 +139,7 @@ import androidx.annotation.DrawableRes
     "option" -> R.drawable.sf_option
     "paintbrush" -> R.drawable.sf_paintbrush
     "paintpalette" -> R.drawable.sf_paintpalette
+    "pause.circle" -> R.drawable.sf_pause_circle
     "pause.fill" -> R.drawable.sf_pause_fill
     "pencil" -> R.drawable.sf_pencil
     "person.2" -> R.drawable.sf_person_2
@@ -151,6 +163,7 @@ import androidx.annotation.DrawableRes
     "power" -> R.drawable.sf_power
     "qrcode" -> R.drawable.sf_qrcode
     "qrcode.viewfinder" -> R.drawable.sf_qrcode_viewfinder
+    "questionmark.circle" -> R.drawable.sf_questionmark_circle
     "rectangle.and.hand.point.up.left" -> R.drawable.sf_rectangle_and_hand_point_up_left
     "rectangle.portrait.and.arrow.right" -> R.drawable.sf_rectangle_portrait_and_arrow_right
     "rectangle.stack.fill" -> R.drawable.sf_rectangle_stack_fill
@@ -159,6 +172,8 @@ import androidx.annotation.DrawableRes
     "safari" -> R.drawable.sf_safari
     "shift" -> R.drawable.sf_shift
     "shippingbox" -> R.drawable.sf_shippingbox
+    "sidebar.right" -> R.drawable.sf_sidebar_right
+    "slider.horizontal.3" -> R.drawable.sf_slider_horizontal_3
     "square.and.arrow.down" -> R.drawable.sf_square_and_arrow_down
     "square.and.arrow.up" -> R.drawable.sf_square_and_arrow_up
     "square.and.pencil" -> R.drawable.sf_square_and_pencil

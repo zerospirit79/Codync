@@ -68,6 +68,15 @@ fn later_rounds_ask_only_the_members_another_member_mentioned() {
         Vec::<String>::new(),
         "the user's mentions pick the first round"
     );
+    let late_turn = |late: &[Entry]| -> Vec<String> {
+        let first = speakers(&members, &[said("@cara look")], Some(late), 0, &HashMap::new());
+        first.into_iter().map(|b| b.id.clone()).collect()
+    };
+    assert_eq!(
+        late_turn(&[by("a", "@bob check", 2)]),
+        ["b"],
+        "a late turn asks who the late answer names, from round 0"
+    );
 }
 
 use crate::api::devices::Caller;
@@ -79,7 +88,7 @@ use std::time::Duration;
 /// real processes, and a busy CI runner (Windows above all) can take seconds to start one.
 const WAIT: Duration = Duration::from_secs(30);
 
-/// A host with agent bots `a` and `b` (the scripted fixture agent) and a group of both.
+/// A host with agent bots (the scripted fixture agent) and a group of them all.
 struct Room {
     hub: Arc<Hub>,
     dir: PathBuf,
@@ -87,17 +96,22 @@ struct Room {
 }
 
 impl Room {
+    /// Bots `a` and `b`.
     fn new() -> Self {
+        Self::with(&["a", "b"])
+    }
+
+    fn with(ids: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!("codync-group-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("test.db")).unwrap();
         let agent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/team_agent.py");
-        for id in ["a", "b"] {
+        for &id in ids {
             let cwd = dir.join(id);
             std::fs::create_dir_all(&cwd).unwrap();
             let cfg: BotConfig = serde_json::from_value(json!({
                 "id": id, "name": id, "backend": "fixture", "cwd": cwd,
-                "command": crate::shell::python(&agent), "notify": false,
+                "command": codync_agent::shell::python(&agent), "notify": false,
             }))
             .unwrap();
             store.save_bot(&cfg).unwrap();
@@ -110,10 +124,12 @@ impl Room {
             19222,
         );
         hub.start().unwrap();
+        // `a` twice: the roster deduplicates.
+        let members = [ids, &["a"]].concat();
         let group = hub
             .create_bot(
                 serde_json::from_value(
-                    json!({"id": "", "kind": "group", "name": "Crew", "description": "Ship the release", "members": ["a", "b", "a"]}),
+                    json!({"id": "", "kind": "group", "name": "Crew", "description": "Ship the release", "members": members}),
                 )
                 .unwrap(),
             )
@@ -148,11 +164,26 @@ impl Room {
             .collect()
     }
 
+    async fn until(&self, done: impl Fn() -> bool, what: &str) {
+        tokio::time::timeout(WAIT, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect(what);
+    }
+
+    fn asked(&self, bot: &str) -> bool {
+        self.dir.join(bot).join("prompts.jsonl").exists()
+    }
+
     async fn settle(&self) {
         tokio::time::timeout(WAIT, async {
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let idle = ["a", "b"].iter().all(|b| self.hub.runtime(b).status == BotStatus::Idle);
+                let ids = ["a", "b"].map(|b| [b.to_owned(), self.thread(b)]);
+                let idle = ids.iter().flatten().all(|b| self.hub.runtime(b).status == BotStatus::Idle);
                 if idle && self.hub.bots_json(0).unwrap().iter().all(|b| b["status"] == "idle") {
                     break;
                 }
@@ -160,6 +191,11 @@ impl Room {
         })
         .await
         .expect("room settles");
+    }
+
+    /// `member`'s reply thread in the group.
+    fn thread(&self, member: &str) -> String {
+        thread::id(&self.group, member)
     }
 
     async fn shutdown(self) {
@@ -289,104 +325,139 @@ async fn replies_quote_the_message_they_answer() {
 async fn stop_ends_the_room_turn_before_the_next_speaker() {
     let room = Room::new();
     room.send("BLOCK everyone look", None).await;
-    let hub = room.hub.clone();
-    tokio::time::timeout(WAIT, async {
-        while hub.runtime("a").status != BotStatus::Working {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("a starts");
+    room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a starts").await;
     crate::api::dispatch(&room.hub, &Caller::Local, "stop", json!({"botId": room.group})).await.unwrap();
     room.settle().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!room.dir.join("b/prompts.jsonl").exists(), "b never got a turn after Stop");
+    assert!(!room.asked("b"), "b never got a turn after Stop");
     assert!(room.replies(&Lane::main(&room.group)).iter().all(|(_, t)| t != "reply: group"));
     room.shutdown().await;
 }
 
-/// `a` runs a turn in its own chat, and the room asks it: returns the room's notice.
-async fn ask_busy_a(room: &Room) -> Entry {
-    crate::api::dispatch(&room.hub, &Caller::Local, "send", json!({"botId": "a", "text": "BLOCK long work"}))
-        .await
-        .unwrap();
-    let hub = room.hub.clone();
-    tokio::time::timeout(WAIT, async {
-        while hub.runtime("a").status != BotStatus::Working {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("a starts its own turn");
-
+/// `a` answers the room from its reply thread there: its own chat's turn doesn't hold the room up.
+#[tokio::test]
+async fn a_member_busy_in_its_own_chat_answers_the_room_at_once() {
+    let room = Room::new();
+    let main = Lane::main(&room.group);
+    // The room's prompt quotes the chat clipped, so the word that holds the turn lies past the clip.
+    let hold = json!({"botId": "a", "text": format!("{} BLOCK", "long work ".repeat(40))});
+    crate::api::dispatch(&room.hub, &Caller::Local, "send", hold).await.unwrap();
+    room.until(|| room.hub.runtime("a").status == BotStatus::Working, "a starts its own turn").await;
     room.send("@a are you there", None).await;
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let entries = hub.store.history(&room.group, i64::MAX, 100).unwrap();
-            if let Some(e) = entries.into_iter().find(|e| e.kind == "notice") {
-                break e;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("a busy notice in the room")
-}
-
-#[tokio::test]
-async fn a_member_busy_in_its_own_chat_is_announced_and_answers_once_free() {
-    let room = Room::new();
-    let main = Lane::main(&room.group);
-    // The room says why `a` is quiet right away instead of waiting out the ask timeout in silence.
-    let notice = ask_busy_a(&room).await;
-    assert_eq!(notice.data["text"], "a is busy in another chat and will answer here when it's done.");
-    assert_eq!(room.replies(&main), [] as [(String, String); 0]);
-
-    // Its own turn ends, then it answers the room.
+    room.until(|| !room.replies(&main).is_empty(), "a answers the room while its own turn runs").await;
+    assert_eq!(room.replies(&main), [("a".to_owned(), "reply: group".to_owned())]);
+    assert_eq!(room.hub.runtime("a").status, BotStatus::Working, "its own turn still runs");
+    let notices = room.hub.store.history(&room.group, i64::MAX, 100).unwrap();
+    assert!(notices.iter().all(|e| e.kind != "notice"), "nothing says it is busy");
+    // Its reply thread isn't the box's: it takes no seat under maxThreads and the dispatcher leaves it alone.
+    let thread = room.thread("a");
+    assert!(room.hub.store.bot(&thread).unwrap().is_some_and(|r| r.config.is_room()));
+    assert!(crate::chat::work::of(&room.hub.store, "a").is_empty());
     std::fs::write(room.dir.join("a/release"), "").unwrap();
     room.settle().await;
-    assert_eq!(room.replies(&main), [("a".to_owned(), "reply: group".to_owned())]);
     room.shutdown().await;
 }
 
+/// A room turn that runs long doesn't hold up the member's own chat, and Stop there leaves the room alone; the
+/// group's Stop ends it.
 #[tokio::test]
-async fn stopping_a_busy_member_in_its_own_chat_keeps_its_room_answer() {
+async fn the_room_and_a_members_own_chat_never_wait_on_each_other() {
     let room = Room::new();
     let main = Lane::main(&room.group);
-    ask_busy_a(&room).await;
-    // The user frees `a` from its own chat: the answer the room was promised still comes.
+    room.send("@a BLOCK hold the room", None).await;
+    let thread = room.thread("a");
+    room.until(|| room.hub.runtime(&thread).status == BotStatus::Working, "a answers the room").await;
+    let send = |text: &str| {
+        crate::api::dispatch(&room.hub, &Caller::Local, "send", json!({"botId": "a", "text": text.to_owned()}))
+    };
+    send("hello").await.unwrap();
+    let own = || room.replies(&Lane::main("a"));
+    room.until(|| !own().is_empty(), "a's own chat answers meanwhile").await;
     crate::api::dispatch(&room.hub, &Caller::Local, "stop", json!({"botId": "a"})).await.unwrap();
-    tokio::time::timeout(WAIT, async {
-        while room.replies(&main).is_empty() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("a answers the room after its own Stop");
-    assert_eq!(room.replies(&main), [("a".to_owned(), "reply: group".to_owned())]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(room.hub.runtime(&thread).status, BotStatus::Working, "Stop in its own chat leaves the room turn");
+    crate::api::dispatch(&room.hub, &Caller::Local, "stop", json!({"botId": room.group})).await.unwrap();
+    room.until(|| room.hub.runtime(&thread).status != BotStatus::Working, "the group's Stop ends it").await;
+    assert_eq!(room.replies(&main), [] as [(String, String); 0]);
     room.shutdown().await;
 }
 
+/// One reply thread per member and group, whose session goes on across room turns until it took `MAX_TURNS`; it goes
+/// when the member leaves, and a new one answers when it comes back.
 #[tokio::test]
-async fn a_late_answer_survives_newer_messages_and_sees_them() {
+async fn a_reply_thread_keeps_its_session_and_goes_with_the_member() {
+    let room = Room::new();
+    let ask = async |text: &str| {
+        room.send(text, None).await;
+        room.settle().await;
+        let prompts = std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap();
+        prompts.lines().last().unwrap().to_owned()
+    };
+    // The sessions `a`'s agent began (the fixture names every session alike); its own chat stays quiet here.
+    let begun = || {
+        let log = std::fs::read_to_string(room.dir.join("a/sessions.jsonl")).unwrap_or_default();
+        log.lines().filter(|l| l.contains("\"session/new\"")).count()
+    };
+    let thread = room.thread("a");
+    let row = || room.hub.store.bot(&thread).unwrap().filter(|r| !r.deleted);
+    ask("@a first").await;
+    assert_eq!(begun(), 1);
+    let prompt = ask("@a second").await;
+    assert_eq!(begun(), 1, "the same session");
+    assert!(prompt.contains("User: @a second") && !prompt.contains("@a first"), "only what's new: {prompt}");
+    // What the user said in the room reaches the member's dreaming as the user's words.
+    let read = room.hub.store.conversation_since("a", std::slice::from_ref(&room.group), 0, 100).unwrap();
+    assert!(read.iter().any(|e| e.data["text"] == "@a second"));
+
+    // A session that took its room turns starts over, and reads the room's recent lines again.
+    room.hub.store.kv_set(&thread::turns_key(&thread), &thread::MAX_TURNS.to_string()).unwrap();
+    let prompt = ask("@a third").await;
+    assert_eq!(begun(), 2, "a new session");
+    assert!(prompt.contains("@a first"), "a new session reads the room: {prompt}");
+
+    room.hub.update_bot(&json!({"id": room.group, "members": ["b"]})).unwrap();
+    assert!(row().is_none(), "it left with the member");
+    // Back in the group, the member answers from a new reply thread, which keeps its session in turn.
+    room.hub.update_bot(&json!({"id": room.group, "members": ["a", "b"]})).unwrap();
+    ask("@a fourth").await;
+    assert_eq!(begun(), 3, "a new thread, a new session");
+    let prompt = ask("@a fifth").await;
+    assert_eq!(begun(), 3, "the new thread keeps its session");
+    assert!(!prompt.contains("@a fourth"), "only what's new: {prompt}");
+    assert!(row().is_some_and(|r| r.config.is_room() && r.session_id.is_some()));
+
+    // The group's deletion takes its reply threads with it.
+    room.hub.delete_bot(&room.group).unwrap();
+    assert!(row().is_none() && room.hub.store.kv_get(&thread::turns_key(&thread)).is_none());
+    room.shutdown().await;
+}
+
+/// A card in a group waits on the reply thread of the member that raised it; a thread's on that thread.
+#[test]
+fn a_card_in_a_group_is_answered_by_its_members_reply_thread() {
+    let card = |author: &str, thread: Option<&str>| Entry {
+        bot_id: "g".into(),
+        kind: "permission".into(),
+        data: json!({"author": author, "thread": thread.map(|id| json!({"id": id}))}),
+        ..said("")
+    };
+    assert_eq!(crate::chat::work::card_actor(&card("a", None)), thread::id("g", "a"));
+    assert_eq!(crate::chat::work::card_actor(&card("g", None)), "g", "the chat's own");
+    assert_eq!(crate::chat::work::card_actor(&card("a", Some("thread-1"))), "thread-1");
+}
+
+/// The room stopped waiting for a member that ran long: its answer still asks who it names.
+#[tokio::test]
+async fn a_member_that_outlives_the_room_still_has_its_mentions_asked() {
     let room = Room::new();
     let main = Lane::main(&room.group);
-    ask_busy_a(&room).await;
-    room.send("@b meanwhile check CI", None).await;
-    tokio::time::timeout(WAIT, async {
-        while room.replies(&main).is_empty() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("b answers while a is busy");
-
-    std::fs::write(room.dir.join("a/release"), "").unwrap();
-    room.settle().await;
-    // `a` still takes its room turn, on a prompt built when it starts: it sees b's reply.
-    let prompts = std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap();
-    let late = prompts.lines().last().unwrap();
-    assert!(late.contains("User: @b meanwhile check CI") && late.contains("b: reply: group"), "{prompts}");
+    // The fixture answers in two chunks 0.4 s apart, so a 200 ms wait always ends first.
+    room.hub.groups.set_member_timeout(Duration::from_millis(200));
+    room.send("@a PING take your time", None).await;
+    room.until(|| room.asked("b"), "b is asked after the overdue answer").await;
+    let prompts = std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap();
+    assert!(prompts.contains("a: @b over to you"), "b sees what named it: {prompts}");
+    assert_eq!(room.replies(&main), [("a".to_owned(), "@b over to you".to_owned())]);
     room.shutdown().await;
 }
 
@@ -396,4 +467,33 @@ fn pass_is_recognized_loosely() {
         assert!(is_pass(t), "{t:?}");
     }
     assert!(!is_pass("I'll pass this to Bob"));
+}
+
+#[test]
+fn a_routine_that_ends_in_a_pass_says_nothing() {
+    for t in [
+        "(pass)",
+        "Product newsletter, doesn't qualify. (pass)",
+        "**Nothing new in the inbox.**\n\n(pass)",
+        "All quiet.\n  (pass)  \n",
+        "Shipped.\n(pass).",
+        "**(pass)**",
+        "產品電子報，不符合條件。(pass)",
+        "沒有新郵件。(pass)。",
+        "",
+    ] {
+        assert!(ends_in_pass(t), "{t:?}");
+    }
+    for t in [
+        "I'll pass this to Bob",
+        "Nothing to pass.",
+        "Something to report.",
+        "Build failed.\n***",
+        "The (pass) line was empty.\nso nothing ran",
+        "Nightly checks:\n- build (fail)\n- lint (pass)",
+        "- (pass)",
+        "條件(pass)",
+    ] {
+        assert!(!ends_in_pass(t), "{t:?}");
+    }
 }

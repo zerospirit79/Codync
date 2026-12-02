@@ -11,6 +11,9 @@ struct PairingView<Leading: View>: View {
     var onSkip: (() -> Void)? = nil
     /// On past the install page: the user is pairing this way now.
     var onContinue: (() -> Void)? = nil
+    /// The first run's other way, on the install page: New cloud computer. Nil while Codync Cloud isn't open to this
+    /// account, and when pairing another computer later (Computers has the Codync Cloud card).
+    var startCloud: (() -> Void)? = nil
     /// Top-left on the first page (back to the welcome, the account switcher).
     @ViewBuilder var leading: Leading
 
@@ -38,7 +41,7 @@ struct PairingView<Leading: View>: View {
             ZStack {
                 switch step {
                 case .install:
-                    InstallPage(os: $os) { onContinue?(); go(.scan) }
+                    InstallPage(os: $os, startCloud: startCloud) { onContinue?(); go(.scan) }
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 case .scan:
                     ScanPage(os: os) { if inModal { dismissModal() } }
@@ -101,6 +104,7 @@ private struct InstallPage: View {
     private static let websiteLink = "https://www.codync.dev"
 
     @Binding var os: ComputerOS
+    let startCloud: (() -> Void)?
     let next: () -> Void
     @Environment(AccountSession.self) private var account
     @State private var linkCopied = false
@@ -127,6 +131,8 @@ private struct InstallPage: View {
                             .foregroundStyle(Palette.secondary)
                     }
 
+                    if let startCloud { StartCloudButton(action: startCloud) }
+
                     VStack(alignment: .leading, spacing: 10) {
                         Hint("Open the website on your computer to download Codync")
                         Button {
@@ -140,7 +146,7 @@ private struct InstallPage: View {
                         .buttonStyle(.secondary)
                         // The same account is what lets this phone find the computer afterwards.
                         if let email = account.email {
-                            Text(L10n.tr("Sign in there with {email} and it shows up here.").replacingOccurrences(of: "{email}", with: email))
+                            Text(L10n.tr("Sign in there with {email} and add it to your account, and it shows up here.").replacingOccurrences(of: "{email}", with: email))
                                 .font(.subheadline)
                                 .foregroundStyle(Palette.secondary)
                         }
@@ -265,7 +271,7 @@ private struct ScanPage: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L10n.tr("Scan the pairing code")).pageTitle()
                     Text(os == .mac
-                         ? L10n.tr("On your Mac, click Codync in the menu bar, then Pair iPhone.")
+                         ? L10n.tr("On your Mac, click Codync in the menu bar, then Pair phone.")
                          : L10n.tr("On your computer, run this in a terminal:"))
                         .font(.body)
                         .foregroundStyle(Palette.secondary)
@@ -292,8 +298,14 @@ private struct ScanPage: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(L10n.tr(error)).font(.footnote).foregroundStyle(Palette.danger)
                         // The usual cause: the phone has no road to the computer yet.
-                        if unreachable { Label(L10n.tr("Check that this iPhone and the computer are on the same Wi-Fi or both on Tailscale, or that “Reach from anywhere” is on in Codync on the computer."),
+                        if unreachable { Label(L10n.tr(account.isSignedIn
+                                                       ? "Check that this iPhone and the computer are on the same Wi-Fi or both on Tailscale, or that “Reach from anywhere” is on in Codync on the computer."
+                                                       : "Check that this iPhone and the computer are on the same Wi-Fi or both on Tailscale."),
                               systemImage: "wifi.exclamationmark")
+                            .font(.footnote)
+                            .foregroundStyle(Palette.secondary) }
+                        if unreachable { Label(L10n.tr("Also check that Local Network is on for Codync in iOS Settings, and that the Wi-Fi isn't a guest network."),
+                              systemImage: "lock.shield")
                             .font(.footnote)
                             .foregroundStyle(Palette.secondary) }
                     }
@@ -305,7 +317,7 @@ private struct ScanPage: View {
 
                 // How it connects is never a choice here: every paired computer gets every route.
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(L10n.tr(RelayCopy.pairing(pasted: pasted)), systemImage: "lock.fill")
+                    Label(L10n.tr(RelayCopy.pairing(pasted: pasted, signedIn: account.isSignedIn)), systemImage: "lock.fill")
                     if tailscaleOn {
                         Label(L10n.tr("Tailscale is on: Codync connects over it directly."), systemImage: "checkmark.circle.fill")
                     } else {

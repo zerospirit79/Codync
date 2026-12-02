@@ -9,7 +9,7 @@ test('the agent console shows agents, processes and the restore service', async 
       await page.keyboard.press('Escape')
       await page.waitForTimeout(400)
     }
-    await page.locator('.sidebar-header-action').first().click()
+    await page.locator('[data-console]').click()
     await expect(page.getByRole('tablist').first()).toBeVisible()
     await expect(page.getByRole('tab').nth(0)).toBeVisible()
     await expect(page.locator('[data-agent]').first()).toBeVisible()

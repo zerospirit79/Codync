@@ -28,8 +28,9 @@ public final class BotStore {
         case unpaired
         case connecting
         case online
-        /// The relay says the computer isn't connected; messages can wait in its mailbox.
-        case computerOffline(lastSeen: Date?)
+        /// The relay says the computer isn't connected; messages can wait in its mailbox. `waking`: the relay is
+        /// starting it (a cloud computer asleep).
+        case computerOffline(lastSeen: Date?, waking: Bool = false)
         /// Can't reach the computer at all (no direct route, no relay), or it can't confirm this
         /// device's access for now.
         case offline(String)
@@ -42,6 +43,11 @@ public final class BotStore {
     /// The first catch-up has arrived: everything up to the host's rev when this app connected.
     public internal(set) var caughtUp = false
     var catchUpRev = Int64.max
+    /// This events stream has delivered its whole catch-up; false again as soon as the stream stops or is replaced.
+    var streamCaughtUp = false
+    /// Online and caught up on this stream: the roster matches the host, so the icon badge stops using
+    /// the computer's alert counts.
+    var rosterIsCurrent: Bool { connection == .online && streamCaughtUp }
     /// The `since` this connection's events stream was opened with; the `hello` that opens its
     /// catch-up reads it (after a mirror reset `rev` no longer says what was requested).
     var requestedSince: Int64 = 0
@@ -59,17 +65,48 @@ public final class BotStore {
     public internal(set) var hostRoute: HostRoute?
     public internal(set) var client: HostClient?
     public internal(set) var hello: Hello?
+    /// Summaries for the roster pins and the workflow list. Not written into the bot cache, and not a rev.
+    public internal(set) var workflows: [WorkflowSummary] = []
+    /// Bumped when an open workflow should reload its graph.
+    public internal(set) var workflowReload = 0
+    /// Bumped when an open run should reload. Run and step events do not reload a graph.
+    public internal(set) var workflowRunReload = 0
+    public internal(set) var deletedWorkflows: Set<String> = []
     /// The host's version and `minApp`, kept even when the rest of its `hello` can't be read.
     public internal(set) var hostVersion: HostVersion?
     /// An update this phone asked of the computer; cleared when its version changes.
     public internal(set) var hostUpdate: HostUpdate?
+    /// Who runs it when it's a Codync Cloud computer, as the account lists it; nil for the user's own.
+    public internal(set) var cloudHosting: CloudHosting?
     public internal(set) var bots: [String: Bot] = [:]
     public internal(set) var entries: [String: [Entry]] = [:]
+    /// Threads' transcripts as they come in, by thread id: never part of a chat, and gone with the thread.
+    public internal(set) var threadEntries: [String: [Entry]] = [:]
+    /// Ended threads older than the bots' `work` carries, as far as the Threads list paged them (`BotStore+OlderThreads`).
+    public internal(set) var olderThreads = OlderThreadList()
+    /// Moved on when the older threads start over (a new `hello`, another keep choice): a page asked before is dropped.
+    public internal(set) var olderThreadsGeneration = 0
+    var loadingOlderThreads = false
     public internal(set) var usage: Usage
+    /// The newest order still to send, and the task sending them (`setUsageOrder`).
+    @ObservationIgnored var usageOrderWaiting: [String]?
+    @ObservationIgnored var usageOrderSending: Task<Void, Never>?
     /// The computer's remote screen (`nil`: the host predates it).
     public internal(set) var screen: ScreenState?
     /// The computer's network of the user's computers (`nil`: the host predates it).
     public internal(set) var network: NetworkView?
+    /// The apps given MCP access here, as last read (`nil`: not read yet).
+    public internal(set) var mcpApps: [McpApp]?
+    /// The latest read of `mcpApps` started: an older one's reply is dropped.
+    @ObservationIgnored var mcpAppsRead = 0
+    /// The computer's installs, running on their own or just ended (`agentSetups`).
+    public internal(set) var agentSetups: [AgentSetup] = []
+    /// The computer keeps an install running with no app watching (`agentSetups` in its stream's hello); an older one
+    /// ends it when its terminal closes.
+    var runsSetups = false
+    /// Installs that ended or ask something since the user last looked: Extensions shows each until it is opened or
+    /// put away.
+    public internal(set) var setupNotices: [AgentSetup] = []
     /// Installed on the computer, for the Plugins screen and bot settings.
     public internal(set) var installedConnectors: [InstalledConnector] = []
     public internal(set) var installedSkills: [InstalledSkill] = []
@@ -80,11 +117,20 @@ public final class BotStore {
     @ObservationIgnored var composerPasted: [String: [String]] = [:]
     public let fileDownloads = FileDownloads()
     var artifacts = ArtifactCache()
+    /// The agents' model lists this computer gave (`models(for:)`): a model panel opens on one at once.
+    private var modelLists: [AgentLogin: AgentModels] = [:]
     public var lastError: String?
     /// The open conversation (navigation path).
     public var selection: String?
     /// The remote screen viewer (iPhone); `codync://screen` opens it.
     public var screenRequest: ScreenRequest?
+
+    /// A bot whose details its conversation should open (from the view of all bots' work), on which page, consumed
+    /// by it.
+    public internal(set) var detailsRequest: (botId: String, tab: DetailsTab)?
+
+    /// A task whose card its bot's conversation should bring into view, consumed by it.
+    public internal(set) var cardRequest: (botId: String, task: WorkTask)?
 
     /// A Shortcuts request, consumed by the matching conversation.
     public internal(set) var voiceCallRequest: String?
@@ -99,12 +145,10 @@ public final class BotStore {
     public var onSent: (@MainActor (Bot, SendProgress) -> Void)?
     /// A prompt reached the computer or its mailbox.
     var onPromptSent: @MainActor () -> Void = { ReviewInvitation.shared.sent() }
-    /// A bot appeared, changed or went away.
+    /// A bot appeared, changed or went away, or this stream's catch-up finished (`rosterIsCurrent`).
     var onRosterChanged: (@MainActor () -> Void)?
     /// The computer's addresses or keys changed (merged from its `hello`); persist it.
     var onComputerChanged: (@MainActor (Computer) -> Void)?
-    /// Its `hello` says this phone paired without the computer joining the account (`Hello.joinAccount`).
-    var onJoinAccount: (@MainActor (HostClient) -> Void)?
 
     public let storage: SharedStore.Context
     /// Opens a channel to the computer as it is now: its route, and the addresses and keys merged since.
@@ -121,7 +165,8 @@ public final class BotStore {
     var rev: Int64 = 0
     var hostId: String?
     var streamTask: Task<Void, Never>?
-    var eventsTask: Task<Void, Never>?
+    /// Replacing or dropping it clears `streamCaughtUp`: no new stream has caught up yet.
+    var eventsTask: Task<Void, Never>? { didSet { streamCaughtUp = false } }
     var isActive = true
     /// A call's audio: what the computer tells its voice (`CallCue`), and its end.
     struct VoiceCall {
@@ -136,6 +181,8 @@ public final class BotStore {
     @ObservationIgnored var callEnds = 0
     var saveTask: Task<Void, Never>?
     var rewound = false
+    /// While everything is fetched again (`refetchAll`): the entries the computer has sent since it began.
+    var refetched: Set<String>?
     /// Events stayed undecodable after the rewind.
     var unreadable = false
     /// This app's marketing version, compared with the host's `minApp`.
@@ -150,6 +197,7 @@ public final class BotStore {
     /// The chats on screen, by the view showing each.
     @ObservationIgnored var readingViews: [UUID: String] = [:]
 
+    /// What the mirror was synced under (`syncStamp`): from the cache, then from each hello. Nil: nothing held yet.
     var cacheStamp: String?
 
     /// Loads this context's `DeviceIdentity` itself.
@@ -187,6 +235,15 @@ public final class BotStore {
         if case .computerOffline = heldDrop ?? connection { computer.boxKey != nil && transport is any RemoteTransport } else { false }
     }
 
+    /// Can't reach a computer with no relay: text waits on this phone until it can (`sendHeld`).
+    public var holdsOnPhone: Bool {
+        guard computer.cloud == nil else { return false }
+        switch connection {
+        case .connecting, .offline: return true
+        default: return false
+        }
+    }
+
     /// What headers show: a reconnect the grace period keeps quiet reads "Connecting…"
     /// as soon as an action is waiting on it.
     public var shownConnection: Connection { waiting > 0 && connection == .online ? .connecting : connection }
@@ -197,6 +254,7 @@ public final class BotStore {
     /// (docs/reference/compatibility.md). `nil` until the host has answered, and whenever
     /// a version can't be read: an unknown is never a reason to lock someone out.
     public var mismatch: VersionMismatch? {
+        if let reason = AppFloor.shared.reason { return .appFloor(reason: reason) }
         guard let hostVersion else { return nil }
         if let found = VersionMismatch.check(app: appVersion, hostVersion: hostVersion.version, minApp: hostVersion.minApp) {
             return found
@@ -209,7 +267,28 @@ public final class BotStore {
         return nil
     }
 
-    /// Roster order: the lead, pinned bots, then where the user dragged them, then most recent activity.
+    /// A Codync Cloud computer older than this app's `minHost`: the cloud updates it on its own (this app's
+    /// `Codync-App` header asks for it), so it reads as updating, not as something for the user to do.
+    public var isCloudUpdating: Bool {
+        if case .updateHost = mismatch { cloudHosting != nil } else { false }
+    }
+
+    /// A Codync Cloud computer that's asleep, or on its way up: a connection or a message wakes it, so it isn't offline.
+    public var isAsleep: Bool {
+        if case .computerOffline = connection { isWaking || cloudHosting?.state.isAsleep == true } else { false }
+    }
+
+    /// The relay is waking this cloud computer (about 10 to 30 seconds): it's coming, not offline. Only the relay says
+    /// so: the account list's `starting` stays after a wake whose host never came back.
+    public var isWaking: Bool {
+        if case .computerOffline(_, waking: true) = connection { true } else { false }
+    }
+
+    /// Can't be reached, and not because it's updating or asleep (or waking): messaging a sleeping cloud computer
+    /// wakes it (Android `AppState.unreachable`).
+    public var isUnreachable: Bool { isOffline && !isUpdating && !isAsleep }
+
+        /// Roster order: the lead, pinned bots, then where the user dragged them, then most recent activity.
     public var roster: [Bot] {
         bots.values.filter { !$0.hidden }.sorted {
             if $0.band != $1.band { return $0.band < $1.band }
@@ -245,6 +324,21 @@ public final class BotStore {
 
     static let queueActionsHost = "2.39.0"
 
+    /// From host 2.48.1 a reply can quote a part of a message (`send`'s `replyPart`); an older host drops the part
+    /// and quotes the whole message, so its messages offer no Select Text.
+    public var supportsReplyPart: Bool {
+        hostVersion.map { !AppVersion.isBelow($0.version, Self.replyPartHost) } ?? false
+    }
+
+    static let replyPartHost = "2.48.1"
+
+    /// From host 2.50.0 the user names their own computer (`setComputerName`); an older host has no such method.
+    public var supportsComputerName: Bool {
+        hostVersion.map { !AppVersion.isBelow($0.version, Self.computerNameHost) } ?? false
+    }
+
+    static let computerNameHost = "2.50.0"
+
     static let sectionsHost = "2.32.0"
 
     /// Display name for a harness id, as the host reports it (falls back to the built-in list).
@@ -262,15 +356,28 @@ public final class BotStore {
         backend.available ? backend.name : "\(backend.name) (not installed)"
     }
 
-    public var hiddenBots: [Bot] { bots.values.filter(\.hidden).sorted { $0.name < $1.name } }
+    /// `backends` as the Agent pickers list them, once per login (`Backend.loginSeats`).
+    func loginSeats(_ backends: [Backend], on: AgentLogin, logins: (Backend) -> [String?]? = { _ in nil }) -> [LoginSeat] {
+        backends.flatMap { $0.loginSeats(label: agentLabel($0), on: on, logins: logins($0)) }
+    }
+
+    /// The agents a chat's box can switch its bot to, once per login: the installed ones and the one in use (`readyLogins`).
+    public func readySeats(on: AgentLogin) -> [LoginSeat] {
+        loginSeats((hello?.backends ?? []).filter { $0.available || $0.id == on.backend }, on: on) { $0.readyLogins(on: on) }
+    }
+
+    public var hiddenBots: [Bot] { bots.values.filter { $0.hidden && !$0.plain }.sorted { $0.name < $1.name } }
+    /// The box of threads that run without a bot: a hidden bot of the host's own, listed only on the Threads tab.
+    public var plainBox: Bot? { bots.values.first(where: \.plain) }
 
     /// Everything in a bot's or group's chat this device has, oldest first (trace included).
     /// A chat as the views read it. A message taken back (`unqueue`) stays only in `entries`, for `upsert`'s rev guard
     /// against a late response.
     public func chat(_ botId: String) -> [Entry] { (entries[botId] ?? []).filter { $0.data.removed != true } }
 
+    /// Not while everything is fetched again (`refetchAll`): a page would sit below entries about to go.
     public func canLoadOlder(_ botId: String) -> Bool {
-        !historyComplete.contains(botId) && chat(botId).contains { $0.seq > 0 && $0.seq != Int64.max }
+        refetched == nil && !historyComplete.contains(botId) && chat(botId).contains { $0.seq > 0 && $0.seq != Int64.max }
     }
 
     /// A group's bots that still exist.
@@ -281,6 +388,16 @@ public final class BotStore {
         id.flatMap { bots[$0]?.name } ?? fallback ?? "A deleted bot"
     }
 
+    /// The model list `login` offers as this computer gave it last.
+    func models(for login: AgentLogin) -> AgentModels? { modelLists[Self.listed(login)] }
+
+    func keepModels(_ list: AgentModels, for login: AgentLogin) { modelLists[Self.listed(login)] = list }
+
+    /// An empty login profile is the default login.
+    private static func listed(_ login: AgentLogin) -> AgentLogin {
+        AgentLogin(backend: login.backend, loginProfile: login.loginProfile.flatMap { $0.isEmpty ? nil : $0 })
+    }
+
     func updateComputer(_ change: (inout Computer) -> Void) {
         var c = computer
         change(&c)
@@ -288,19 +405,4 @@ public final class BotStore {
         computer = c
         onComputerChanged?(c)
     }
-}
-
-/// A file picked in the composer, sent with the next message.
-public struct OutgoingFile: Identifiable, Sendable {
-    public let id = UUID()
-    public let name: String
-    public let data: Data
-
-    public init(name: String, data: Data) {
-        self.name = name
-        self.data = data
-    }
-
-    /// Anything larger is refused by the computer.
-    public static let maxSize = 100 * 1024 * 1024
 }

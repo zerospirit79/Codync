@@ -128,7 +128,7 @@ export function PiPane() {
                   fits
                 />
                 <Button disabled={busy !== null || !phase} onClick={() => void act('start')}>{busy === 'start' ? 'Starting…' : 'Start phase'}</Button>
-                <input className="console-input grow" value={message} onChange={(e) => setMessage(e.target.value)} placeholder={tr('Message to continue the session')} aria-label="Message to continue the session" />
+                <input className="console-input grow" value={message} onChange={(e) => setMessage(e.target.value)} placeholder={tr('Message to continue the session')} aria-label={tr('Message to continue the session')} />
                 <Button kind="secondary" disabled={busy !== null || !message || !task.latestSessionId} onClick={() => void act('continue')}>Continue</Button>
               </div>
               <div className="pi-columns">

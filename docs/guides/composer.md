@@ -32,13 +32,15 @@ iPhone and the desktop app show local image attachments as thumbnails above the 
 with a remove button in the upper-right corner. The entire image fits inside the
 preview; its original data remains the attachment sent to the host. On iPhone,
 ImageIO creates display-sized thumbnails off the main actor; the desktop app
-(`views/thread/ComposerAttachment.tsx`) lets the browser decode the image. Invalid image data falls
+(`views/chat/ComposerAttachment.tsx`) lets the browser decode the image. Invalid image data falls
 back to the filename chip, as do non-image files. Multiple attachments scroll
 horizontally and remain removable individually.
 
-On the iPhone a copied image goes in through **Paste** in the + menu; the
-composer never suggests the clipboard on its own, and focusing it does not read
-or attach clipboard contents. Picking a photo or image file uses the same preview.
+On the iPhone a copied image goes in through the field's own Paste (its edit
+menu, ⌘V) or **Paste** in the + menu. To offer Paste, the composer only checks
+whether the clipboard holds an image (`hasImages`, and `changeCount` while the
+field edits: no content read, no paste notice); it never suggests the clipboard
+on its own and attaches nothing until the user pastes. Picking a photo or image file uses the same preview.
 A draft containing only attachments shows Send, including when another reply is
 running (the message is queued).
 
@@ -54,7 +56,7 @@ placeholder reads "Reply…", and leaving the chat cancels the reply. See
 
 While the bot works anywhere (its own chat, a room, a routine), the user's queued messages leave the transcript and
 wait above the box, oldest first, one line each: the desktop's tray tucked under the composer's top edge
-(`views/thread/QueuedMessages.tsx`), the phones' card past the + button (`Thread/QueuedMessages.swift`,
+(`views/chat/QueuedMessages.tsx`), the phones' card over the box (`Chat/QueuedMessages.swift`,
 `QueuedMessages.kt`), the terminal's band over its input (`view/queue.rs`). An idle bot takes the next message at once,
 so the chat keeps showing that one.
 

@@ -264,7 +264,7 @@ pub fn open_terminal(cwd: &str, command: Option<&str>, title: Option<&str>) -> R
     ];
     let mut last = String::new();
     for (bin, args) in candidates {
-        let Some(path) = crate::agent::backends::which(bin) else { continue };
+        let Some(path) = codync_agent::backends::which(bin) else { continue };
         let mut cmd = Command::new(path);
         cmd.args(&args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(unix)]

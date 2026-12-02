@@ -2,38 +2,60 @@
 
 mod analytics;
 mod approvals;
+mod auto_order;
 mod bot;
+mod computer_name;
+mod credentials;
 mod editor;
 mod events;
 mod exchange;
 mod fallbacks;
+mod find;
 mod forms;
 mod group_form;
 mod input;
+mod kofi;
+mod login_profiles;
 mod model;
 mod navigate;
 mod new_bot;
 mod overlay_keys;
 mod pair;
+mod projects;
 mod queue;
 mod roster;
 mod section_order;
+pub mod setups;
 mod slash;
 mod steps;
+mod thread_keep;
 mod ui;
+mod usage_chooser;
+mod whats_new;
+mod work;
 
 pub use approvals::parse_modes;
 pub use bot::{AgentModel, Bot, ModelOption, OwnMemory};
 pub use editor::Editor;
 pub use exchange::{ConversationRow, Exchange, Item, Outcome, conversation, group, rows};
+pub use find::{Find, match_ranges};
+pub use kofi::KofiSheet;
+pub(in crate::tui) use kofi::URL as KOFI_URL;
 pub use model::{After, Entry, Kind, Mark, Msg, Status};
+pub use queue::Queued;
 pub use roster::{RosterLine, cursor_line, rename_fold, roster_lines, stops};
 pub use slash::SlashAction;
-pub(super) use steps::{running_turn, working_steps};
+pub(super) use steps::{nested, running_turn, subagent_line, working_steps};
+pub use thread_keep::palette_label;
 pub use ui::{
     ACTIONS, Action, COLORS, Click, Confirm, ConfirmAct, Dir, FIELDS, FILTERS, Field, Focus, FolderMode, FolderPicker,
     Form, Goto, GotoItem, GroupField, GroupForm, Hits, NewBot, NewBotField, Overlay, PairCode, SHAPES, Toast, Toggle,
     TraceMode, Width,
+};
+pub use whats_new::WhatsNew;
+pub use work::{
+    Background, Folder, MAX_THREADS, Origin, Sections, Source, Threads, WorkStatus, WorkTask, can_cut_in, counts,
+    is_shared, threads_at_once, word,
 };
 
 use crate::tui::l10n::tr;
@@ -46,6 +68,17 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::manage::Shell;
 use super::net::Client;
 
+/// How long a failed read receipt waits before it is sent again.
+const READ_RETRY: Duration = Duration::from_secs(5);
+
+/// Where a chat's or thread's read receipt stands.
+#[derive(Clone, Copy)]
+enum Receipt {
+    Sent,
+    /// It failed; sent again from this time.
+    RetryAt(Instant),
+}
+
 #[derive(Clone)]
 struct PendingSend {
     text: String,
@@ -54,11 +87,16 @@ struct PendingSend {
     busy: bool,
 }
 
+/// Whose model list it is: the agent and its login profile (`None`: the default login).
+pub type ModelKey = (String, Option<String>);
+
 #[allow(clippy::struct_excessive_bools, reason = "independent UI flags, not a state machine")]
 pub struct App {
     pub client: Client,
     pub(super) tx: UnboundedSender<Msg>,
     pub url: String,
+    /// Whether the host is this computer's. Attached with `--url` nothing tells: a tunnel's address looks local.
+    pub on_this_computer: bool,
     pub host: String,
     pub home: String,
     /// The host's version (`hello`): features newer than `MIN_HOST` check it.
@@ -73,6 +111,8 @@ pub struct App {
     pub screen: Value,
     /// This computer's network (`networkView`'s shape); null on hosts without one.
     pub network: Value,
+    /// The computer's installs, running on their own or just ended (`agentSetups`).
+    pub agent_setups: Vec<Value>,
     /// The host's account and relay (`cloudStatus`, `cloud` events): null until the pair sheet asks.
     pub cloud: Value,
     /// Phones waiting for this computer to let them in (`pairingRequests`), oldest first.
@@ -119,6 +159,8 @@ pub struct App {
     pub reply: Option<String>,
     /// A message picked to act on: reply, react, copy, save its files (`r`, then j/k and ↵).
     pub pick: Option<String>,
+    /// Find in the open conversation (`/` or ^f).
+    pub find: Option<Find>,
     /// Chat lines showing their full text: a handoff (`o` on the picked line).
     pub unfolded: HashSet<String>,
     /// Roster sections showing their label alone (`z`); this run only.
@@ -127,19 +169,21 @@ pub struct App {
     pub section_order: Vec<String>,
     /// Voice calls' own messages, by call id (`callEntries`): the chat loaded here may not reach back to them.
     pub call_entries: HashMap<String, Vec<Entry>>,
+    /// Background threads' own transcripts, by thread id (`threadEntry` events, `threadEntries`): never part of a chat.
+    pub thread_entries: super::manage::ThreadEntries,
     pub market: (Vec<Toggle>, Vec<Toggle>),
     /// Installed connectors and skills as the host lists them.
     pub plugins: (Vec<Value>, Vec<Value>),
-    /// Models each agent offers (`None` while loading).
-    pub models: HashMap<String, Option<Vec<AgentModel>>>,
-    /// Agents whose model list came with Fast mode.
-    pub fast_mode: HashSet<String>,
-    /// The modes each agent's model list came with.
-    pub modes: HashMap<String, Vec<crate::agent::modes::Mode>>,
+    /// Models each agent (and login profile) offers (`None` while loading).
+    pub models: HashMap<ModelKey, Option<Vec<AgentModel>>>,
+    /// Agent/login-profile pairs whose model list came with Fast mode.
+    pub fast_mode: HashSet<ModelKey>,
+    /// The modes each agent's (and login profile's) model list came with.
+    pub modes: HashMap<ModelKey, Vec<codync_agent::modes::Mode>>,
     /// A setup terminal holding the screen.
     pub shell: Option<Shell>,
-    /// Chats marked read since their bot's unread count last changed.
-    reading: HashSet<String>,
+    /// Chats marked read since their bot's unread count last changed, and threads since their dot last changed.
+    reading: HashMap<String, Receipt>,
     history_busy: HashSet<String>,
     /// Permission cards whose answer is on its way, with the chosen option.
     pub answering: HashMap<String, String>,
@@ -152,6 +196,25 @@ pub struct App {
     pub hint: Option<(String, Instant)>,
     /// Whether this computer shares usage analytics (`None`: before the first `hello`).
     pub analytics: Option<bool>,
+    /// Whether a bot with a new message moves to the top of the roster (`None`: before `hello`, or an older host).
+    pub auto_order: Option<bool>,
+    /// How many days after it last ended a thread is deleted, 0 never (`None`: before `hello`, or an older host, which
+    /// lists no older threads either).
+    pub thread_keep_days: Option<u32>,
+    /// `hello.workflows`: this host serves the workflow list.
+    pub workflows: bool,
+    /// Whether `resetCredentials` can be used here (`hello`): not on a Codync Cloud computer or an older host.
+    pub credentials_reset: bool,
+    /// `hello.routineFolder`: a routine can name the folder its runs work in.
+    pub routine_folder: bool,
+    /// `hello.projects`: bots have a list of projects and a worktree mode, and `cwd` is always the bot's home.
+    pub projects: bool,
+    /// `hello.worktreeFill`: a git project's shared folders are linked into each new worktree (`sharedFolders`).
+    pub worktree_fill: bool,
+    /// `hello.unlimitedThreads`: a bot's threads at once may be Unlimited (`maxThreads` null).
+    pub unlimited_threads: bool,
+    /// `hello.renameThreads`: the user may rename a thread (`renameWork`).
+    pub rename_threads: bool,
     /// What usage analytics has reported this run (`app_opened`, `screen_viewed`).
     seen: analytics::Seen,
 }
@@ -164,6 +227,7 @@ impl App {
             client,
             tx,
             url,
+            on_this_computer: true,
             host: String::new(),
             home: String::new(),
             host_version: String::new(),
@@ -175,6 +239,7 @@ impl App {
             usage: Value::Null,
             screen: Value::Null,
             network: Value::Null,
+            agent_setups: vec![],
             cloud: Value::Null,
             pairing_requests: vec![],
             backends: vec![],
@@ -205,17 +270,19 @@ impl App {
             chat_top: false,
             reply: None,
             pick: None,
+            find: None,
             unfolded: HashSet::new(),
             folded: HashSet::new(),
             section_order: Vec::new(),
             call_entries: HashMap::new(),
+            thread_entries: super::manage::ThreadEntries::default(),
             market: (vec![], vec![]),
             plugins: (vec![], vec![]),
             models: HashMap::new(),
             fast_mode: HashSet::new(),
             modes: HashMap::new(),
             shell: None,
-            reading: HashSet::new(),
+            reading: HashMap::new(),
             history_busy: HashSet::new(),
             answering: HashMap::new(),
             history_done: HashSet::new(),
@@ -223,12 +290,32 @@ impl App {
             floors: HashMap::new(),
             hint: None,
             analytics: None,
+            auto_order: None,
+            thread_keep_days: None,
+            workflows: false,
+            credentials_reset: false,
+            routine_folder: false,
+            projects: false,
+            worktree_fill: false,
+            unlimited_threads: false,
+            rename_threads: false,
             seen: analytics::Seen::default(),
         }
     }
 
     pub fn call(&self, method: &'static str, body: Value, after: After) {
+        // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0.
+        let (method, body) = super::net::old_host::outgoing(&self.host_version, method, body);
         self.client.spawn_call(method, body, after, self.tx.clone());
+    }
+
+    /// `send` `body`, with `files` uploaded first when there are any; to an older host as `call` maps it.
+    pub(in crate::tui) fn send_message(&self, body: Value, files: Vec<std::path::PathBuf>, after: After) {
+        if files.is_empty() {
+            return self.call("send", body, after);
+        }
+        let (_, body) = super::net::old_host::outgoing(&self.host_version, "send", body);
+        self.client.spawn_send_files(body, files, after, self.tx.clone());
     }
 
     // ---------- derived ----------
@@ -240,7 +327,7 @@ impl App {
     pub fn counts(&self) -> [usize; 4] {
         let mut c = [0; 4];
         for b in self.bots.values().filter(|b| !b.hidden) {
-            match b.mark() {
+            match b.roster_mark() {
                 Mark::Need => c[0] += 1,
                 Mark::Work => c[1] += 1,
                 Mark::Unread => c[2] += 1,
@@ -266,8 +353,33 @@ impl App {
     }
 
     pub fn pending(&self) -> Option<&Entry> {
+        self.to_answer(|_| true)
+    }
+
+    /// The newest pending card of one kind: F-keys answer the choice card and y/a/n/N the approval, even when a
+    /// card of the other kind came after it.
+    pub fn pending_of(&self, kind: Kind) -> Option<&Entry> {
+        self.to_answer(|e| e.kind == kind)
+    }
+
+    /// The selected chat's pending card that `wanted` takes and the keys answer: the picked one (Work's `↵` on an
+    /// task that needs you picks its card), else the newest.
+    fn to_answer(&self, wanted: impl Fn(&Entry) -> bool) -> Option<&Entry> {
         let id = self.selected.as_ref()?;
-        self.lane(id).into_iter().rev().find(|e| e.pending())
+        card_to_answer(self.lane(id).into_iter().filter(|e| e.pending() && wanted(e)), self.pick.as_ref())
+    }
+
+    /// The card `task` waits on in `bot`'s chat (an approval, a choice, a sign-in): the newest one, or, when that is a
+    /// sign-in and another (the agent the turn left signed out, while its fallback was too) holds the task's message,
+    /// that one, whose sign-in sends it again.
+    pub fn card_of(&self, bot: &str, task: &WorkTask) -> Option<&Entry> {
+        let waits = |e: &&Entry| (e.pending() || e.waits_for_sign_in()) && e.data["task"] == task.id.as_str();
+        let cards: Vec<&Entry> = self.lane(bot).into_iter().filter(waits).collect();
+        let newest = *cards.last()?;
+        if !newest.waits_for_sign_in() {
+            return Some(newest);
+        }
+        Some(cards.into_iter().rfind(|e| e.holds_messages()).unwrap_or(newest))
     }
 
     /// The message the composer replies to, in the selected chat.
@@ -317,11 +429,13 @@ impl App {
             || self.hint.is_some()
             || !self.online
             || !self.answering.is_empty()
-            || self.bots.values().any(|b| b.status == Status::Working)
+            // A working task's time runs while its bot's chat is idle.
+            || self.bots.values().any(|b| b.status == Status::Working || b.work.iter().any(|i| i.status.live()))
     }
 
-    fn select(&mut self, id: &str) {
+    pub(in crate::tui) fn select(&mut self, id: &str) {
         if self.selected.as_deref() != Some(id) {
+            self.close_find();
             self.selected = Some(id.to_owned());
             self.reply = None;
             self.pick = None;
@@ -337,7 +451,7 @@ impl App {
         let ids: Vec<(String, bool)> = self
             .roster()
             .iter()
-            .map(|b| (b.id.clone(), b.mark() == want && (want != Mark::Need || b.away().is_none())))
+            .map(|b| (b.id.clone(), b.roster_mark() == want && (want != Mark::Need || b.away().is_none())))
             .collect();
         let start = self.selected.as_ref().and_then(|s| ids.iter().position(|(x, _)| x == s)).map_or(0, |i| i + 1);
         let found = (0..ids.len()).map(|k| &ids[(start + k) % ids.len()]).find(|(_, hit)| *hit).cloned();
@@ -373,7 +487,7 @@ impl App {
         }
     }
 
-    /// Drops expired toasts and keeps the viewed bot marked read.
+    /// Drops expired toasts, keeps the viewed bot marked read and the shown thread's pull request fresh.
     pub fn tick(&mut self) {
         if self.selected.is_none()
             && let Some(id) = self.roster().first().map(|b| b.id.clone())
@@ -385,19 +499,50 @@ impl App {
         if self.hint.as_ref().is_some_and(|(_, until)| *until <= now) {
             self.hint = None;
         }
-        if self.chat_visible()
-            && self.term_focused
-            && let Some(b) = self.bot()
-            && b.unread > 0
-        {
-            let id = b.id.clone();
-            if self.reading.insert(id.clone()) {
-                self.call("markRead", json!({"botId": id}), After::Nothing);
-            }
+        if let Some(id) = self.chat_to_mark() {
+            self.mark_read(id);
+        }
+        if let Some(id) = self.thread_to_mark() {
+            self.mark_read(id);
         }
         if self.chat_top && self.chat_visible() {
             self.load_history();
         }
+        self.refresh_shown_thread_pr();
+    }
+
+    /// The chat on screen, when it has replies the user hasn't seen.
+    fn chat_to_mark(&self) -> Option<String> {
+        let b = self.bot().filter(|b| self.chat_visible() && self.term_focused && b.unseen() > 0)?;
+        self.read_due(&b.id).then(|| b.id.clone())
+    }
+
+    /// The thread open on screen, when its row's dot is white or red: it is seen now (amber waits for the answer).
+    fn thread_to_mark(&self) -> Option<String> {
+        let Some(Overlay::Thread(sheet)) = self.overlays.last() else { return None };
+        let task = self.bots.get(&sheet.bot)?.work.iter().find(|t| t.id == sheet.task)?;
+        let news = task.dot.is_some_and(crate::hub::Dot::clears_on_open);
+        (self.term_focused && news && self.read_due(&sheet.thread)).then(|| sheet.thread.clone())
+    }
+
+    /// Whether `id` needs a receipt now: connected, and not sent already or failed too recently.
+    fn read_due(&self, id: &str) -> bool {
+        self.online
+            && match self.reading.get(id) {
+                None => true,
+                Some(Receipt::Sent) => false,
+                Some(Receipt::RetryAt(at)) => *at <= Instant::now(),
+            }
+    }
+
+    fn mark_read(&mut self, id: String) {
+        self.reading.insert(id.clone(), Receipt::Sent);
+        self.call("markRead", json!({"botId": id.clone()}), After::Read(id));
+    }
+
+    /// A receipt that failed is sent again after a pause, not on the next tick.
+    fn read_failed(&mut self, id: String) {
+        self.reading.insert(id, Receipt::RetryAt(Instant::now() + READ_RETRY));
     }
 
     fn load_history(&mut self) {
@@ -420,10 +565,10 @@ pub fn mismatch_text(m: &crate::compat::Mismatch, host: &str) -> String {
     let host = if host.is_empty() { "the computer" } else { host };
     match m {
         crate::compat::Mismatch::UpdateApp { minimum } => {
-            format!("Update this app: {host} needs Codync {minimum} or newer here.")
+            format!("Update this app: the app on this computer needs Codync {minimum} or newer ({host} requires it).")
         }
         crate::compat::Mismatch::UpdateHost { version, minimum } => format!(
-            "Update Codync on {host}: it runs {version}, this app needs {minimum} or newer. ^k → Check for updates."
+            "Update Codync on {host}: it runs {version}; that computer needs Codync {minimum} or newer. ^k → Check for updates."
         ),
     }
 }
@@ -437,6 +582,21 @@ pub fn copy(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{}\x07", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text));
     let _ = out.flush();
+}
+
+/// The card among `cards` (oldest first) that the chat's keys answer: the picked one, else the newest.
+pub(in crate::tui) fn card_to_answer<'a>(
+    cards: impl IntoIterator<Item = &'a Entry>,
+    pick: Option<&String>,
+) -> Option<&'a Entry> {
+    let mut newest = None;
+    for e in cards {
+        if pick == Some(&e.id) {
+            return Some(e);
+        }
+        newest = Some(e);
+    }
+    newest
 }
 
 fn page(h: usize) -> isize {
@@ -481,9 +641,12 @@ pub fn fuzzy(query: &str, fields: &[&str]) -> bool {
     })
 }
 
+/// `path` with the computer's `home` folder as `~`, on either kind of separator; unchanged outside the home folder
+/// (`/Users/me2` isn't in `/Users/me`) or without one.
 pub fn tilde(path: &str, home: &str) -> String {
+    let home = home.trim_end_matches(['/', '\\']);
     match path.strip_prefix(home) {
-        Some(rest) if !home.is_empty() => format!("~{rest}"),
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with(['/', '\\'])) => format!("~{rest}"),
         _ => path.to_owned(),
     }
 }
@@ -492,6 +655,52 @@ pub fn tilde(path: &str, home: &str) -> String {
 pub(in crate::tui) fn test_app() -> App {
     let (tx, _) = tokio::sync::mpsc::unbounded_channel();
     App::new(Client::new("http://127.0.0.1:1", None), tx, String::new())
+}
+
+/// A host that hands each request it gets to `requests`, answering them all alike: its address and `requests`.
+#[cfg(test)]
+pub(in crate::tui) async fn recording_host() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+    let base = format!("http://{}", listener.local_addr().expect("its address"));
+    let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                let mut chunk = [0; 4096];
+                let read = socket.read(&mut chunk).await.expect("a request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let _ = seen.send(String::from_utf8_lossy(&request).into_owned());
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+            let _ = socket.write_all(answer).await;
+        }
+    });
+    (base, requests)
+}
+
+/// The next request [`recording_host`] got.
+#[cfg(test)]
+pub(in crate::tui) async fn next_request(requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+    tokio::time::timeout(Duration::from_secs(10), requests.recv())
+        .await
+        .expect("the host hears of it in time")
+        .expect("the host is up")
+}
+
+/// What `draw` leaves in `area`, line by line.
+#[cfg(test)]
+pub(in crate::tui) fn screen(
+    area: ratatui::layout::Rect,
+    draw: impl FnOnce(&mut ratatui::buffer::Buffer),
+) -> Vec<String> {
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    draw(&mut buf);
+    (0..area.height).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
 }
 
 #[cfg(test)]

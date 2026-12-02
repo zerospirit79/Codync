@@ -23,7 +23,8 @@ suspend fun AppStore.setAgentEnv(backend: String, values: Map<String, String>): 
     refreshBackends()
     return WireJson.decodeFromJsonElement(response)
 }
-internal fun AppStore.setupTerminal(owner: String, backend: String, step: String, method: String?): SetupTerminalSession {
+/** `attach`: a run the computer already has (an install, ended or not), shown instead of starting one. */
+internal fun AppStore.setupTerminal(owner: String, backend: String, step: String, method: String?, loginProfile: String? = null, attach: String? = null): SetupTerminalSession {
     require(step in listOf("install", "login", "node"))
     return setupTerminals.getOrPut(owner) {
         val generation = state.value.generation
@@ -36,9 +37,10 @@ internal fun AppStore.setupTerminal(owner: String, backend: String, step: String
                 return active
             }
             override suspend fun setup(cols: Int, rows: Int): String {
+                if (attach != null) return attach
                 val active = connection()
                 val response = active.call("agentSetup", buildJsonObject { put("backend", backend); put("step", step);
-                    method?.let { put("method", it) }; put("cols", cols); put("rows", rows) }, 300_000)
+                    method?.let { put("method", it) }; loginProfile?.let { put("loginProfile", it) }; put("cols", cols); put("rows", rows) }, 300_000)
                 return response.jsonObject.getValue("term").jsonPrimitive.content
             }
             override suspend fun awaitActive() { foregroundState.first { it } }
@@ -56,10 +58,13 @@ internal fun AppStore.setupTerminal(owner: String, backend: String, step: String
             }
             override suspend fun close(term: String) { last?.takeIf { it.state.value is LinkState.Ready }?.call("termClose", body("term" to term), 2_000) }
         }
-        SetupTerminalSession(contextScope, transport)
+        // An install runs on the computer on its own: leaving its sheet leaves it running (not on a computer before that).
+        SetupTerminalSession(contextScope, transport, keepsRunning = step != "login" && state.value.runsSetups)
     }
 }
 internal fun AppStore.closeSetupTerminal(owner: String) { setupTerminals.remove(owner)?.close(); refreshBackends() }
+/** Leaving an install's sheet: this phone stops watching it, and it runs on. */
+internal fun AppStore.leaveSetupTerminal(owner: String) { setupTerminals.remove(owner)?.close() }
 fun AppStore.refreshPlugins() {
     if ("plugins" in state.value.busy) { pluginsRefreshAgain = true; return }
     action("plugins") {
@@ -184,9 +189,35 @@ suspend fun AppStore.finishConnectionRequest(entryId: String, connectorId: Strin
     try { request.await() } finally { request.cancel() }
 }
 fun AppStore.refreshBackends() = action("backends") {
-    val response = hostQuery("refreshBackends", JsonObject(emptyMap()), 60_000)
-    mutableState.update { it.copy(hello = JsonObject(it.hello.orEmpty() + ("backends" to response.jsonObject.getValue("backends")))) }
+    showBackends(hostQuery("refreshBackends", JsonObject(emptyMap()), 60_000))
 }
+/** The agent list a reply carries (`backends`) replaces the one on screen. */
+private fun AppStore.showBackends(response: JsonElement) =
+    mutableState.update { it.copy(hello = JsonObject(it.hello.orEmpty() + ("backends" to response.jsonObject.getValue("backends")))) }
+/** A new login profile for the agent: an account (signed out: its sign-in follows) or an API key (its key form follows). */
+suspend fun AppStore.addLoginProfile(backend: String, kind: LoginProfileKind): LoginProfile {
+    val response = hostQuery("addLoginProfile", body("backend" to backend, "kind" to kind.wire), 60_000)
+    showBackends(response)
+    return WireJson.decodeFromJsonElement(response.jsonObject.getValue("loginProfile"))
+}
+/** Asks the login profile's agent whether its sign-in went through, and as whom. */
+suspend fun AppStore.checkLoginProfile(backend: String, loginProfile: String) =
+    showBackends(hostQuery("agentAuth", body("backend" to backend, "loginProfile" to loginProfile), 60_000))
+/** Signs a login profile in through its agent, in a browser on the computer; the host answers once that's done (or given up on). */
+suspend fun AppStore.signInLoginProfile(backend: String, loginProfile: String) =
+    showBackends(hostQuery("agentAuthenticate", body("backend" to backend, "loginProfile" to loginProfile), 660_000))
+/** Names a login profile, or without one the default (the login the computer already has); an empty name clears it. */
+suspend fun AppStore.renameLoginProfile(backend: String, loginProfile: String?, name: String) =
+    showBackends(hostQuery("renameLoginProfile", body("backend" to backend, "loginProfile" to loginProfile, "name" to name)))
+/** The host refuses while a bot still uses the login profile, and says so. */
+suspend fun AppStore.removeLoginProfile(loginProfile: String) = showBackends(hostQuery("removeLoginProfile", body("loginProfile" to loginProfile), 60_000))
+/** An API key profile's variables: [vars] as typed ("" removes one), [import] the names whose values the host copies from the login shell now. */
+suspend fun AppStore.setLoginProfileKeys(loginProfile: String, vars: Map<String, String> = emptyMap(), import: List<String> = emptyList()) =
+    showBackends(hostQuery("setLoginProfileKeys", buildJsonObject { put("loginProfile", loginProfile); put("vars", WireJson.encodeToJsonElement(vars))
+        put("import", WireJson.encodeToJsonElement(import)) }, 60_000))
+/** The names (never values) of the login shell's variables, to import from. */
+suspend fun AppStore.loginShellVariables(): List<String> =
+    WireJson.decodeFromJsonElement(hostQuery("loginShellVariables", JsonObject(emptyMap()), 60_000).jsonObject.getValue("names"))
 suspend fun AppStore.installConnector(item: MarketConnector, option: InstallOption, inputs: Map<String, String>): InstalledConnector {
     require(option in item.options && option.complete(inputs)) { "Complete the required connector fields." }
     val response = hostQuery("installConnector", buildJsonObject { put("registryName", item.name); put("option", option.id); put("inputs", WireJson.encodeToJsonElement(inputs)) }, 45_000)

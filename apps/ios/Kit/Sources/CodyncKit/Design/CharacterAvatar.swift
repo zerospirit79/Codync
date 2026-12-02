@@ -59,16 +59,16 @@ public struct CharacterAvatar: View {
 }
 
 public extension Bot {
-    var mood: CharacterAvatar.Mood { needsInput ? .needsInput : isWorking ? .working : .idle }
+    var mood: CharacterAvatar.Mood { needsYouOutside ? .needsInput : isBusyOutside ? .working : .idle }
 }
 
-/// Keep the halftone at every size. Small icons use fewer, larger dots so the
+/// Keep the halftone at every size: 9 × 9 large dots from 18 pt up. Tiny icons use 7 × 7 so the
 /// gaps and hollow eyes survive rasterization in widgets and the Dynamic Island.
 struct DotGrid {
     let cells: Int
-    init(size: CGFloat) { cells = size < 18 ? 7 : size < 28 ? 9 : 13 }
-    var eyeColumns: [Int] { cells == 7 ? [2, 4] : cells == 9 ? [3, 6] : [4, 8] }
-    var eyeRows: [Int] { cells == 13 ? [4, 5, 6] : cells == 9 ? [3, 4] : [2, 3] }
+    init(size: CGFloat) { cells = size < 18 ? 7 : 9 }
+    var eyeColumns: [Int] { cells == 7 ? [2, 4] : [3, 6] }
+    var eyeRows: [Int] { cells == 7 ? [2, 3] : [3, 4] }
 }
 
 struct DottedBody: View {
@@ -178,8 +178,8 @@ struct DottedBody: View {
                 shade *= 0.6 + 0.4 * ripple
             }
             return Ink(dot: d,
-                       radius: step * 0.42 * (0.55 + 0.45 * shade),
-                       ink: grid.cells < 13 ? 0.4 + 0.4 * shade : 0.2 + 0.4 * min(1, shade / 0.7),
+                       radius: step * 0.4 * (0.7 + 0.3 * shade),
+                       ink: 0.4 + 0.4 * shade,
                        tint: shade > 0.6 ? (shade - 0.6) / 0.4 : 0,
                        eye: eyeCols.contains(d.col) && eyeRows.contains(d.row))
         }
@@ -321,6 +321,24 @@ public struct GroupAvatar: View {
     }
 }
 
+/// No bot, the desktop's `NoBotAvatar`: an empty dashed square the size of a bot's avatar.
+public struct NoBotAvatar: View {
+    let size: CGFloat
+
+    public init(size: CGFloat = 44) {
+        self.size = size
+    }
+
+    public var body: some View {
+        Image(systemName: "app.dashed")
+            .resizable()
+            .scaledToFit()
+            .foregroundStyle(Palette.secondary)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
 /// A bot's character, or a group's `members` (Android `BotAvatar`).
 public struct BotAvatar: View {
     let bot: Bot
@@ -344,7 +362,7 @@ public struct BotAvatar: View {
     }
 }
 
-/// Avatar with the roster status dot: lime = unread, orange = needs you.
+/// Avatar with the roster's needs-you badge (the row's `NotificationDotView` says what is unread).
 /// A group shows its `members`.
 public struct AvatarWithStatus: View {
     let bot: Bot
@@ -360,17 +378,12 @@ public struct AvatarWithStatus: View {
     public var body: some View {
         BotAvatar(bot: bot, members: members, size: size)
             .overlay(alignment: bot.lead ? .topTrailing : .bottomTrailing) {
-                if bot.needsInput {
+                if bot.needsYouOutside {
                     Image(systemName: "exclamationmark")
                         .font(.system(size: size * 0.2, weight: .black))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Palette.onWarning)
                         .frame(width: size * 0.36, height: size * 0.36)
                         .background(Palette.warning, in: Circle())
-                        .overlay(Circle().stroke(Palette.background, lineWidth: 2))
-                } else if bot.unread > 0 {
-                    Circle()
-                        .fill(Palette.accentFill)
-                        .frame(width: size * 0.28, height: size * 0.28)
                         .overlay(Circle().stroke(Palette.background, lineWidth: 2))
                 }
             }

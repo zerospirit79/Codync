@@ -1,6 +1,6 @@
 import type { HostClient } from '../client/host-client'
 import { Observable } from '../lib/observable'
-import { trNow } from '../lib/l10n.ts'
+import { trNow } from '../lib/tr-now.ts'
 
 /** One memory entry (the host's `codync_mem::store::Entry`). */
 export interface MemoryEntry {
@@ -112,8 +112,8 @@ export class MemoryStore extends Observable {
 export function authorLabel(entry: MemoryEntry, botName: (id: string | null) => string) {
   switch (entry.author) {
     case 'user': return trNow('You wrote it')
-    case 'bot': return `${botName(entry.authorBot)} remembered it`
-    case 'dream': return 'Dreaming'
+    case 'bot': return trNow('{name} remembered it').replaceAll('{name}', () => botName(entry.authorBot))
+    case 'dream': return trNow('Dreaming')
     default: return trNow('Moved from the old memory')
   }
 }
