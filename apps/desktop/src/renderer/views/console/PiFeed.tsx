@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button } from '../../components/Controls'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
+import { errorText } from '../../lib/error-text'
 import { consoleCall } from './api'
 import { ConsoleError } from './parts'
 import type { PiEvent, PiLog, PiTask } from './types'
@@ -33,7 +34,7 @@ export function PiFeed({ task, session, onSession, brief, onBrief, tick }: {
     setError(null)
     consoleCall<PiLog>('consolePiLog', { task: task.path, session: shown.id, limit: 160 }, 20_000).then(
       (value) => { if (live) setLog(value) },
-      (reason: unknown) => { if (live) setError(reason instanceof Error ? reason.message : String(reason)) },
+      (reason: unknown) => { if (live) setError(errorText(reason)) },
     )
     return () => { live = false }
   }, [task.path, shown?.id, tick])

@@ -5,6 +5,7 @@ import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { analytics } from '../../store/analytics'
 import { useTr } from '../../lib/use-language'
+import { errorText } from '../../lib/error-text'
 import { clock, consoleCall } from './api'
 import { ConsoleEmpty, ConsoleError, ConsoleLoading } from './parts'
 import type { ConsoleAutostart } from './types'
@@ -30,7 +31,7 @@ export function RestorePane() {
       setMessage(done)
       reload()
     } catch (reason) {
-      setFailure(reason instanceof Error ? reason.message : String(reason))
+      setFailure(errorText(reason))
     } finally {
       setBusy(false)
     }

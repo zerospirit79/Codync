@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { errorText } from '../../lib/error-text'
 
 /** Loads `load` now and every `ms`, keeping the last good answer while a refresh runs. */
 export function usePoll<T>(load: () => Promise<T>, ms: number): { data: T | null; error: string | null; reload: () => void } {
@@ -12,7 +13,7 @@ export function usePoll<T>(load: () => Promise<T>, ms: number): { data: T | null
     let live = true
     const run = () => latest.current().then(
       (value) => { if (live) { setData(value); setError(null) } },
-      (reason: unknown) => { if (live) setError(reason instanceof Error ? reason.message : String(reason)) },
+      (reason: unknown) => { if (live) setError(errorText(reason)) },
     )
     void run()
     const id = setInterval(run, ms)

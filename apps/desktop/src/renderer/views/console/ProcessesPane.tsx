@@ -4,6 +4,7 @@ import { Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { analytics } from '../../store/analytics'
 import { useTr } from '../../lib/use-language'
+import { errorText } from '../../lib/error-text'
 import { ago, consoleCall } from './api'
 import { Badge, ConsoleEmpty, ConsoleError, ConsoleLoading } from './parts'
 import type { ConsoleProcess, ConsoleProcesses } from './types'
@@ -47,7 +48,7 @@ export function ProcessesPane() {
       await consoleCall('consoleStopProcess', { pid: p.pid })
       reload()
     } catch (reason) {
-      setFailure(reason instanceof Error ? reason.message : String(reason))
+      setFailure(errorText(reason))
     } finally {
       setBusy(null)
     }

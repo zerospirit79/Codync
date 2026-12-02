@@ -4,6 +4,7 @@ import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { analytics } from '../../store/analytics'
 import { useTr } from '../../lib/use-language'
+import { errorText } from '../../lib/error-text'
 import { ago, consoleCall } from './api'
 import { Badge, ConsoleEmpty, ConsoleError, ConsoleLoading, statusLabel, statusTone } from './parts'
 import { PiFeed } from './PiFeed'
@@ -66,7 +67,7 @@ export function PiPane() {
       if (action === 'continue') setMessage('')
       refresh()
     } catch (reason) {
-      setFailure(reason instanceof Error ? reason.message : String(reason))
+      setFailure(errorText(reason))
     } finally {
       setBusy(null)
     }
