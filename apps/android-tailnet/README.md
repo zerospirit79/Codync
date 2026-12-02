@@ -54,8 +54,9 @@ pairing, а здесь — локальный API хоста и токен.
 `codync-host` проверяет токен только от loopback-пира
 (`api::http::authorized`: `is_loopback(peer.ip()) && token`). С tailnet-адреса
 `100.x.y.z` тот же токен получает `401 invalid token`. Поэтому в комплекте есть
-`tools/tailnet-bridge.py`: он слушает tailnet и переливает байты в
-`127.0.0.1:19222`, где хост видит loopback. Это не меняет `codync-host` и не
+`tools/tailnet-bridge.py`: он слушает адрес этого компьютера в tailnet и переливает
+байты в `127.0.0.1:19222`, где хост видит loopback. Порт наружу (LAN) не открывается:
+по умолчанию мост берёт адрес `100.x` из `tailscale ip -4`. Это не меняет `codync-host` и не
 трогает `~/.codync`.
 
 Мост — ещё и фильтр методов: наружу проходят только `GET /events`, `GET /health`,
@@ -109,7 +110,9 @@ cmake --build /tmp/codync-native
 
    ```sh
    codync-host serve --port 19222          # если ещё не запущен
-   python3 apps/android-tailnet/tools/tailnet-bridge.py --listen 0.0.0.0:19223
+   python3 apps/android-tailnet/tools/tailnet-bridge.py
+   # слушает адрес этого компьютера в tailnet (tailscale ip -4), порт 19223;
+   # свой адрес можно задать явно: --listen 100.x.y.z:19223
    ```
 
 3. Поставьте APK:

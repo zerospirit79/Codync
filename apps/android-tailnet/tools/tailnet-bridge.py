@@ -3,8 +3,9 @@
 
 codync-host accepts its bearer token only from loopback (`api::http::authorized`),
 so a phone that dials the host's 100.x address gets 401 even with the right token.
-This bridge listens on the tailnet and forwards to 127.0.0.1, where the host sees a
-loopback peer. It opens no port outside the tailnet.
+This bridge listens on this computer's Tailscale address and forwards to 127.0.0.1,
+where the host sees a loopback peer. It binds only the tailnet address, never the
+LAN or a public interface.
 
 The bridge is also a method filter: it forwards only what this client needs, never
 the local-only methods (`computerCall`, the console, updates, credentials). A token
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import subprocess
 import sys
 
 # What Codync Tailnet calls. Everything else gets 403 without reaching the host.
@@ -93,6 +95,22 @@ async def handle(client_reader: asyncio.StreamReader, client_writer: asyncio.Str
     )
 
 
+def tailnet_ip() -> str | None:
+    """This computer's IPv4 in the tailnet, from the Tailscale CLI or the interface."""
+    for command in (["tailscale", "ip", "-4"],
+                    ["ip", "-4", "-o", "addr", "show", "dev", "tailscale0"]):
+        try:
+            out = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out.returncode != 0:
+            continue
+        for word in out.stdout.split():
+            if word.count(".") == 3 and word.startswith("100."):
+                return word
+    return None
+
+
 def address(value: str) -> tuple[str, int]:
     host, _, port = value.rpartition(":")
     if not host or not port.isdigit():
@@ -102,15 +120,23 @@ def address(value: str) -> tuple[str, int]:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--listen", type=address, default=("0.0.0.0", 19223),
-                        help="tailnet address to listen on (default 0.0.0.0:19223)")
+    parser.add_argument("--listen", type=address, default=None,
+                        help="address to listen on (default: this computer's tailnet address, port 19223)")
     parser.add_argument("--target", type=address, default=("127.0.0.1", 19222),
                         help="codync-host local API (default 127.0.0.1:19222)")
     args = parser.parse_args()
 
+    listen = args.listen
+    if listen is None:
+        host = tailnet_ip()
+        if host is None:
+            print("bridge: no tailnet address found; start Tailscale or pass --listen HOST:PORT",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        listen = (host, 19223)
     server = await asyncio.start_server(
-        lambda r, w: handle(r, w, *args.target), args.listen[0], args.listen[1])
-    print(f"bridge: {args.listen[0]}:{args.listen[1]} -> {args.target[0]}:{args.target[1]}")
+        lambda r, w: handle(r, w, *args.target), listen[0], listen[1])
+    print(f"bridge: {listen[0]}:{listen[1]} -> {args.target[0]}:{args.target[1]}")
     async with server:
         await server.serve_forever()
 
