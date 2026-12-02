@@ -18,9 +18,14 @@ computer's process table and start terminals on it.
   "Agents & terminals" keeps the agent CLIs and their descendants; "Everything" is the whole
   session. A row opens a terminal in its folder or asks it to stop (SIGTERM, then SIGKILL).
 - **pi tasks** — the same task folders `pi-watch` watches (`~/compat`, `~/poligon`, or
-  `CODYNC_PI_ROOTS`), the running pi pids for each folder, the newest session's errors, tokens
-  and feed, PROGRESS.md, phase files and the last `PI-EXIT`. Start, continue and stop call the
-  user's own `pi-start` and `pi-stop`; the console never launches a model by itself.
+  `CODYNC_PI_ROOTS`), read from what the scripts themselves read: `PROGRESS.md`, `phase*.md`,
+  `.pi_runs`, `*.out` and `~/.pi/agent/sessions`. For the selected task it shows the phase bar
+  pi-watch draws (accepted phases from `PROGRESS.md`, the current one from `.pi_runs`), how long
+  the current phase has been running, the estimate to the end at the pace of the accepted phases,
+  whether pi is running and since when, what it is running or thinking about now, and the session's
+  calls, errors and tokens. The feed pages through the task's sessions (`pi-log`'s events with
+  their times and exit codes) and switches between brief and full output. Start, continue and stop
+  call the user's own `pi-start` and `pi-stop`; the console never launches a model by itself.
 - **Restore** — the systemd --user unit `codync-agent-console.service`, the launches remembered
   in `$CODYNC_HOME/agent-console.json`, and a one-shot "Restore now".
 
@@ -89,6 +94,10 @@ console at launch. Playwright attaches to the sandbox (`e2e/console.spec.ts`).
 
 - Linux is where `/proc` gives the full picture; macOS uses `ps` with fewer columns, Windows
   answers `supported: false`.
+- The pi panel reads state, it does not render pi-watch's TUI: the Poligon stands box is not in
+  it, and the `[ ]` session keys become the ‹ › buttons.
+- pi-watch keeps counting the last phase up to now; the panel ends a stopped task's last phase at
+  its last session activity, so a finished task does not show a timer running for days.
 - A terminal needs the desktop session bus and display. A host started by systemd has them only
   after the unit fills in `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and the Wayland display.
 - The console does not wrap a terminal in the app: it opens the user's terminal emulator. Embedding

@@ -368,3 +368,153 @@
   max-height: 4.3em;
   overflow: hidden;
 }
+
+/* pi-watch's "now" block: phases and the bar, the running timer, the counters. */
+.pi-watch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+}
+.pi-phases {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.pi-phases-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: var(--text-caption);
+}
+.pi-phase-track {
+  flex: 1 1 120px;
+  min-width: 70px;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(var(--text-rgb), 0.1);
+  overflow: hidden;
+}
+.pi-phase-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: rgb(52, 199, 89);
+  transition: width 0.2s ease;
+}
+.pi-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.pi-chip {
+  padding: 1px 7px;
+  border-radius: 9px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--secondary);
+  background: rgba(var(--text-rgb), 0.06);
+}
+.pi-chip.done {
+  color: rgb(30, 140, 66);
+  background: rgba(52, 199, 89, 0.14);
+}
+.pi-chip.current {
+  color: rgb(176, 108, 0);
+  background: rgba(255, 159, 10, 0.18);
+  font-weight: 600;
+}
+.pi-state,
+.pi-doing,
+.pi-counters {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--text-caption);
+}
+.pi-counters {
+  gap: 14px;
+  color: var(--secondary);
+}
+.pi-state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tertiary);
+}
+.pi-state-dot.live {
+  background: rgb(52, 199, 89);
+  box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18);
+}
+.pi-muted {
+  color: var(--tertiary);
+}
+.pi-strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.pi-bad {
+  color: rgb(255, 59, 48);
+}
+.pi-loop {
+  font-size: var(--text-caption);
+  color: rgb(255, 59, 48);
+}
+.pi-task-elapsed,
+.pi-task-frac {
+  flex: none;
+  font-size: 11px;
+  color: var(--tertiary);
+}
+.pi-feed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.pi-session-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pi-session-label {
+  font-size: 11px;
+  color: var(--secondary);
+}
+.pi-nav {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--secondary);
+  font-size: 15px;
+  line-height: 1;
+}
+.pi-nav:hover:not(:disabled) {
+  background: rgba(var(--text-rgb), 0.08);
+  color: var(--text);
+}
+.pi-nav:disabled {
+  opacity: 0.35;
+}
+.pi-event-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--tertiary);
+}
+.pi-event-body {
+  min-width: 0;
+  flex: 1;
+}
+.pi-event.call .pi-event-kind {
+  color: rgb(0, 122, 255);
+}
+.pi-event.bad .pi-event-kind,
+.pi-event.bad .pi-event-text {
+  color: rgb(255, 59, 48);
+}

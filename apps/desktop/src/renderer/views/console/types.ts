@@ -54,19 +54,46 @@ export interface ConsoleProcesses {
 }
 
 export interface PiLast {
+  n?: number
   kind: string
   name?: string
   text: string
   at?: string
+  ts?: string
+  time?: number | null
+  rc?: number | null
+  error?: boolean
+}
+
+export interface PiLoop {
+  kind: 'waiting' | 'repeat'
+  count: number
+  n: number
+  text: string
 }
 
 export interface PiSummary {
   messages: number
+  calls?: number
   errors: number
   tokens: number
   stop?: string | null
+  startedAt?: number | null
+  startedTs?: string | null
   last?: PiLast | null
+  loop?: PiLoop | null
   finished?: boolean
+}
+
+/** One launch of a phase, from `.pi_runs`: when it started and which phase it was. */
+export interface PiPhaseStart {
+  at: number
+  phase: string
+}
+
+export interface PiSessionRef {
+  id: string
+  at?: number | null
 }
 
 export interface PiTask {
@@ -77,12 +104,14 @@ export interface PiTask {
   exit?: number | null
   errors: number
   sessions: number
+  sessionList?: PiSessionRef[]
   latestSession?: string | null
   latestSessionId?: string | null
   latestSessionAt?: number | null
   phases: string[]
   accepted: string[]
   current: string
+  phaseStarts?: PiPhaseStart[]
   progress: string
   summary?: PiSummary | null
   mtime: number
@@ -96,10 +125,13 @@ export interface PiWatch {
 export interface PiEvent {
   n: number
   at?: string
+  ts?: string
+  time?: number | null
   kind: string
   name?: string
   text: string
   error?: boolean
+  rc?: number | null
 }
 
 export interface PiLog {

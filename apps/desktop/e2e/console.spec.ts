@@ -21,6 +21,12 @@ test('the agent console shows agents, processes and the restore service', async 
 
     await page.getByRole('tab').nth(2).click()
     await expect(page.locator('.pi-list')).toBeVisible()
+    await expect(page.locator('.pi-watch')).toBeVisible()
+    await expect(page.locator('.pi-counters')).toBeVisible()
+    await page.locator('.pi-task', { has: page.locator('.pi-task-frac') }).first().click()
+    await expect(page.locator('.pi-phases-head')).toBeVisible()
+    await expect(page.locator('.pi-chips .pi-chip').first()).toBeVisible()
+    await expect(page.locator('.pi-feed-head')).toBeVisible()
 
     await page.getByRole('tab').nth(3).click()
     await expect(page.locator('.console-card .switch').first()).toBeVisible()
