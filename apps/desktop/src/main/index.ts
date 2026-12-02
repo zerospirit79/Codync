@@ -40,6 +40,11 @@ function computerName() {
 
 // UI checks drive the renderer over the DevTools protocol (development builds only).
 if (!app.isPackaged && process.env.CODYNC_REMOTE_DEBUG) app.commandLine.appendSwitch('remote-debugging-port', process.env.CODYNC_REMOTE_DEBUG)
+// A development shell on a Wayland session may have no DISPLAY at all; use the compositor it names.
+if (!app.isPackaged && process.platform === 'linux' && process.env.WAYLAND_DISPLAY && !process.env.DISPLAY
+  && !app.commandLine.hasSwitch('ozone-platform')) {
+  app.commandLine.appendSwitch('ozone-platform', 'wayland')
+}
 
 const host = new HostController()
 registerErrorReports(host)

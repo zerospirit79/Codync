@@ -27,6 +27,7 @@ import { BotEditorView } from './bots/BotEditorView'
 import { MarketplaceView } from './marketplace/MarketplaceView'
 import { SignInCodeDialog } from './marketplace/ConnectorSheets'
 import { SettingsView, type SettingsPage } from './settings/SettingsView'
+import { AgentConsoleView } from './console/AgentConsoleView'
 import { ApprovalSheet } from './settings/ApprovalSheet'
 import { SearchPalette } from './SearchPalette'
 import { AccountWelcomeView, useWelcomeGate } from './AccountWelcomeView'
@@ -211,6 +212,7 @@ function ChatSplitView() {
   const [confirmDelete, setConfirmDelete] = useState<BotTarget | null>(null)
   const [marketplace, setMarketplace] = useState<string | null>(null)
   const [settings, setSettings] = useState<SettingsPage | null>(null)
+  const [consoleOpen, setConsoleOpen] = useState(false)
   const openVoiceSettings = useCallback(() => setSettings('voice'), [])
   const [showAccount, setShowAccount] = useState(false)
   const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight })
@@ -281,6 +283,9 @@ function ChatSplitView() {
     } else if (target === 'computers') {
       debugOpened.current = true
       setSettings('computers')
+    } else if (target === 'console') {
+      debugOpened.current = true
+      setConsoleOpen(true)
     } else {
       const item = app.roster.find((i) => i.bot.name === target)
       if (!item) return
@@ -375,6 +380,7 @@ function ChatSplitView() {
           <Spacer />
           <HStack gap={6} className="no-drag">
             <ComputerFilterHeader hidden={hidden} setHidden={setHidden} manage={() => setSettings('computers')} compact />
+            <IconButton title="Agent console" icon="terminal" size={32} className="sidebar-header-action" onClick={() => setConsoleOpen(true)} />
             <IconButton title="Search" icon="magnifyingglass" size={32} className="sidebar-header-action" onClick={() => setSearching(true)} />
             <IconButton title="New" icon="plus" size={32} className="sidebar-header-action" buttonRef={newButton} menuOpen={newMenu} onClick={() => setNewMenu((o) => !o)} disabled={!onlineStores.length} />
           </HStack>
@@ -412,6 +418,7 @@ function ChatSplitView() {
             <IconButton title="Search" icon="magnifyingglass" onClick={() => setSearching(true)} />
             <IconButton title="New" icon="plus" size={36} buttonRef={railNewButton} menuOpen={railNewMenu} disabled={!onlineStores.length} onClick={() => setRailNewMenu((o) => !o)} />
             <AnchoredMenu open={railNewMenu} onClose={() => setRailNewMenu(false)} anchor={railNewButton} items={newItems} />
+            <IconButton title="Agent console" icon="terminal" size={36} onClick={() => setConsoleOpen(true)} />
             <IconButton title="Extensions" icon="square.grid.2x2" size={36} onClick={openMarketplace} />
             <UpdateBadge size={32} />
             <RailAccountNotice onComputers={() => setSettings('computers')} />
@@ -482,6 +489,9 @@ function ChatSplitView() {
       </Sheet>
       <Sheet open={settings !== null} onClose={() => setSettings(null)} width={Math.min(800, windowSize.width - 80)} height={Math.min(620, sheetHeight)}>
         {settings ? <SettingsView page={settings} setPage={setSettings} /> : null}
+      </Sheet>
+      <Sheet open={consoleOpen} onClose={() => setConsoleOpen(false)} width={Math.min(1080, windowSize.width - 60)} height={sheetHeight}>
+        <AgentConsoleView />
       </Sheet>
       <Dialog
         open={confirmDelete !== null}

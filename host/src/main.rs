@@ -8,6 +8,7 @@ mod background;
 mod chat;
 mod cloud_cli;
 mod compat;
+mod console;
 mod environment;
 mod hub;
 mod icons;
@@ -122,6 +123,11 @@ enum Sub {
     Cloud(cloud_cli::CloudArgs),
     /// Turn this computer's usage analytics on or off, as Settings does (the Windows installer asks with it).
     Analytics(analytics_cli::AnalyticsArgs),
+    /// Agent console: the agents it launched are started again at sign-in.
+    Console {
+        #[command(subcommand)]
+        action: ConsoleAction,
+    },
     /// Your other computers: create a network, invite them, see who is around.
     Network(network_cli::NetworkArgs),
     /// Import bots from another app's export file (`--skill` prints the skill that writes one in Grok Bot).
@@ -212,6 +218,14 @@ enum DevicesAction {
     List,
     /// Remove a device's access; it disconnects at once.
     Revoke { key: String },
+}
+
+#[derive(Subcommand)]
+enum ConsoleAction {
+    /// Start every remembered agent once a desktop is up.
+    Restore,
+    /// Print the launches the console would restore.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -375,6 +389,16 @@ async fn main() -> Result<()> {
         Sub::Access { port, action } => pair_cli::access(port, action.unwrap_or(pair_cli::AccessAction::List)).await,
         Sub::Cloud(args) => cloud_cli::run(args).await,
         Sub::Analytics(args) => analytics_cli::run(args).await,
+        Sub::Console { action } => match action {
+            ConsoleAction::Restore => {
+                println!("{}", console::autostart::restore()?);
+                Ok(())
+            }
+            ConsoleAction::List => {
+                println!("{}", serde_json::to_string_pretty(&console::read_state()?)?);
+                Ok(())
+            }
+        },
         Sub::Network(args) => network_cli::run(args).await,
         Sub::Install { port } => {
             open_store()?;

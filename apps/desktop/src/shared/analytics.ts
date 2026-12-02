@@ -19,6 +19,7 @@ export type Screen =
   | 'computer_access'
   | 'library'
   | 'artifact'
+  | 'agent_console'
 
 /** Outbound links, by what they lead to. */
 export type Link = 'github' | 'docs' | 'issues' | 'discord' | 'app_store' | 'demo' | 'tailscale' | 'privacy' | 'support' | 'install_command'
@@ -58,6 +59,10 @@ export type AnalyticsEvent =
   | { event: 'voice_call_quality'; engine: VoiceCallEngine; ready_ms?: number; reconnects: number; stuck: VoiceStuck; failure: VoiceFailure }
   | { event: 'window_recovery'; outcome: WindowRecoveryOutcome }
   | { event: 'reach_account_answered'; outcome: ReachOutcome; error?: ClaimFailure }
+  | { event: 'agent_console_action'; action: AgentConsoleAction }
+
+/** What someone did in the agent console; never a command, a folder or a process name. */
+export type AgentConsoleAction = 'agent_started' | 'agent_stopped' | 'terminal_opened' | 'pi_started' | 'pi_continued' | 'pi_stopped' | 'restore_changed' | 'restore_now'
 
 /** `track`'s body: the event with its properties, from the desktop app. */
 export const trackBody = (event: AnalyticsEvent) => ({ ...event, app: 'desktop' as const })

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GUI для агентов на базе Codync — прототип</title>
+<style>
+ body{font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;max-width:980px;margin:40px auto;padding:0 22px;color:#1d1d1f;background:#fff}
+ h1{font-size:34px;line-height:1.15;margin:0 0 18px} h2{margin-top:38px;border-top:1px solid #eee;padding-top:24px} h3{margin-top:26px}
+ code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px} pre{background:#f5f5f7;padding:14px;border-radius:10px;overflow:auto}
+ img{max-width:100%;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.12);margin:12px 0 26px;display:block}
+ table{border-collapse:collapse;width:100%} th,td{text-align:left;padding:8px;border-bottom:1px solid #e5e5e7;vertical-align:top}
+ blockquote{margin:0;padding-left:16px;border-left:3px solid #d2d2d7;color:#6e6e73}
+ a{color:#0066cc} .note{color:#6e6e73}
+</style>
+<h1>GUI для агентов на базе Codync — прототип</h1>
+<p>Ветка: <code>feature/agent-console</code>, рабочее дерево (worktree) <code>agent-console</code>.
+База: <code>main</code>, коммит <code>e34b319a</code> (клон <code>leepokai/Codync</code>).
+Коммит прототипа: <code>HEAD</code> ветки (см. <code>git log -1</code>).
+Ничего не запушено в GitHub; всё закоммичено локально.</p>
+<h2>Что сделано</h2>
+<p>В существующее Electron-приложение Codync добавлен экран <strong>Agent console</strong> — одна шторка с
+четырьмя вкладками:</p>
+<ul>
+<li><strong>Агенты</strong> — все установленные на машине CLI-агенты (из каталога ACP, который Codync уже
+  ведёт: Claude Code, Codex, Kimi Code, OpenCode, Pi, Qwen, плюс <code>maki</code> вне каталога), их
+  пути и запущенные экземпляры; отдельный блок инструментов <code>pi-watch</code>, <code>pi-check</code>, <code>pi-log</code>,
+  <code>pi-wait</code>, <code>pi-start</code>, <code>pi-stop</code>, <code>pi-archive</code>. Каждого можно открыть в терминале, остановить
+  его процессы, а запуск с включённым «Восстанавливать при входе» запоминается.</li>
+<li><strong>Процессы</strong> — все процессы пользователя из <code>/proc</code>: pid, ppid, команда, каталог, время
+  старта, TTY, тип (<code>agent</code>, <code>terminal</code>, <code>codync</code>, <code>other</code>). Фильтр «Агенты и терминалы» /
+  «Всё», поиск, кнопки «Терминал» (открыть терминал в каталоге процесса) и «Остановить»
+  (SIGTERM, затем SIGKILL). Сюда попадают сторонние TUI: <code>opencode</code>, <code>codex</code>, <code>maki</code>,
+  <code>kimi</code>, <code>pi</code>, их pty-демоны и терминалы.</li>
+<li><strong>Задачи pi</strong> — то же, что показывает <code>pi-watch</code>: каталоги <code>~/compat</code> и <code>~/poligon</code> (или
+  <code>CODYNC_PI_ROOTS</code>), запущенные <code>pi</code> по каталогу, последняя сессия, число ошибок инструментов,
+  токены, лента событий, <code>PROGRESS.md</code>, файлы фаз, последний <code>PI-EXIT</code>. Кнопки «Запустить
+  фазу», «Продолжить», «Остановить pi» вызывают пользовательские <code>pi-start</code>/<code>pi-stop</code>.</li>
+<li><strong>Восстановление</strong> — статус <code>codync-agent-console.service</code> (systemd --user), список
+  запомненных запусков, включение/выключение автозапуска и «Восстановить сейчас».</li>
+</ul>
+<p>Скриншоты (сняты с работающего sandbox-прототипа):</p>
+<p><img alt="Агенты" src="screenshots/agents.png" /></p>
+<p><img alt="Инструменты pi" src="screenshots/agents-tools.png" /></p>
+<p><img alt="Процессы" src="screenshots/processes.png" /></p>
+<p><img alt="Все процессы" src="screenshots/processes-all.png" /></p>
+<p><img alt="Задачи pi" src="screenshots/pi.png" /></p>
+<p><img alt="Восстановление" src="screenshots/restore.png" /></p>
+<h2>Архитектура</h2>
+<p>Переиспользовано:</p>
+<ul>
+<li><code>host/src/agent/backends</code> — существующий каталог ACP-агентов (<code>hello.backends</code>), определение
+  установленных CLI и их путей. Новый экран не заводит второй список агентов.</li>
+<li><code>host/src/api</code> — тот же <code>POST /api/&lt;method&gt;</code> с bearer-токеном для локальных приложений;
+  новые методы не меняют формат существующих.</li>
+<li><code>apps/desktop</code> — существующая шторка <code>Sheet</code>, <code>ModalHeader</code>, <code>TabChoice</code>, <code>Button</code>,
+  <code>Switch</code>, <code>AgentIcon</code>; экран открывается из иконки терминала в шапке сайдбара и из
+  compact-rail.</li>
+<li><code>~/.pi/agent/sessions</code> и каталоги задач — формат, который уже читает <code>pi-watch</code>; ничего в
+  <code>~/.pi</code> не пишется.</li>
+<li>systemd --user — тот же механизм, которым уже запускается <code>codync-host.service</code>.</li>
+</ul>
+<p>Добавлено в host:</p>
+<table>
+<thead>
+<tr>
+<th>Файл</th>
+<th>Что</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>host/src/console/processes.rs</code></td>
+<td>чтение <code>/proc</code>, типы процессов, дерево предков, остановка, запуск терминала (<code>ptyxis</code> → <code>kgx</code> → <code>xterm</code>)</td>
+</tr>
+<tr>
+<td><code>host/src/console/agents.rs</code></td>
+<td>агенты из ACP-каталога + <code>maki</code>/<code>aider</code>/<code>goose</code>, счётчики запущенных, список pi-инструментов</td>
+</tr>
+<tr>
+<td><code>host/src/console/pi.rs</code></td>
+<td>задачи, сессии, лента, <code>PROGRESS.md</code>, фазы, <code>PI-EXIT</code>, <code>pi-start</code>/<code>pi-stop</code></td>
+</tr>
+<tr>
+<td><code>host/src/console/autostart.rs</code></td>
+<td><code>agent-console.json</code>, unit <code>codync-agent-console.service</code>, <code>console restore</code></td>
+</tr>
+<tr>
+<td><code>host/src/api/console.rs</code></td>
+<td>методы <code>console*</code></td>
+</tr>
+<tr>
+<td><code>host/src/console/mod.rs</code></td>
+<td>состояние консоли в <code>$CODYNC_HOME</code></td>
+</tr>
+</tbody>
+</table>
+<p>Новые методы (все — только для этого компьютера; в <code>devices.rs</code> они в <code>LOCAL_ONLY</code>, телефон
+их не получит):</p>
+<p><code>consoleAgents</code>, <code>consoleProcesses</code>, <code>consolePiWatch</code>, <code>consolePiLog</code>, <code>consolePiAction</code>,
+<code>consoleOpenTerminal</code>, <code>consoleStartAgent</code>, <code>consoleStopProcess</code>, <code>consoleAutostart</code>,
+<code>consoleSetAutostart</code>, <code>consoleRemoveLaunch</code>, <code>consoleRestoreNow</code>, <code>consoleState</code>.</p>
+<p>Наблюдение за произвольными процессами — прямой обход <code>/proc</code> под uid пользователя: <code>comm</code>,
+<code>cmdline</code>, <code>cwd</code>, <code>tty</code>, <code>stat</code> (ppid, starttime, btime). Агент определяется по имени команды
+из списка известных CLI; «корень» процесса — ближайший предок-агент или терминал, поэтому
+показываются и потомки (MCP-серверы, pty-демоны), а не только верхний процесс. cgroup/systemd
+не понадобились: <code>/proc</code> даёт pid, каталог и старт без прав root.</p>
+<p>Автозапуск:</p>
+<ul>
+<li>список запусков хранится в <code>$CODYNC_HOME/agent-console.json</code> (в sandbox — своя копия, не
+  <code>~/.codync</code>);</li>
+<li><code>consoleSetAutostart { enabled: true }</code> пишет
+  <code>~/.config/systemd/user/codync-agent-console.service</code> с
+  <code>ExecStart="&lt;codync-host&gt;" console restore</code>, <code>WantedBy=default.target</code>, затем
+  <code>systemctl --user daemon-reload</code> и <code>enable</code>;</li>
+<li><code>codync-host console restore</code> ждёт до 45 с графическую сессию, пропускает уже запущенных
+  агентов в том же каталоге и открывает остальных через терминал;</li>
+<li>сам хост Codync уже стартует через <code>codync-host.service</code>; новый unit добавляет только
+  агентов, запущенных из консоли.</li>
+</ul>
+<h2>Что проверено</h2>
+<ul>
+<li><code>cargo check</code> — чисто; <code>cargo test --bin codync-host console</code> — 8 тестов, все проходят.</li>
+<li><code>npm run typecheck</code> — чисто.</li>
+<li><code>npm test</code> — проходит при <code>LC_ALL=en_US.UTF-8</code> (5 тестов падают на системной русской локали
+  и падают так же без наших изменений; это проверка локализации, не консоли).</li>
+<li><code>npx playwright test -c e2e/playwright.config.ts console.spec.ts</code> — проходит.</li>
+<li>API в живом sandbox-хосте (порт 19300): агенты (7 установленных), 345 процессов, 38 задач
+  pi, лог сессии, открытие <code>ptyxis</code>, остановка процесса <code>sleep</code>, включение/выключение
+  автозапуска (unit создан, <code>systemctl --user is-enabled</code> → <code>enabled</code>, затем <code>disable</code> и
+  удаление), добавление/удаление запомненного запуска, <code>console restore</code> с пустым списком.</li>
+<li><code>~/.codync/codync.db</code>, <code>~/.config/opencode</code>, <code>~/.pi</code> не изменялись. <code>pi</code> не запускался:
+  кнопки старта/продолжения не нажимались, проверялись только чтение и API.</li>
+</ul>
+<h2>Как запустить прототип</h2>
+<pre><code class="language-sh">cd /home/shilovps/.local/share/opencode/worktree/14ece9/agent-console/apps/desktop
+npm ci
+# На Wayland без XWayland нужен флаг (добавлен в tools/dev.mjs):
+CODYNC_ELECTRON_ARGS='--ozone-platform=wayland' \
+XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0 \
+DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus \
+npm run dev -- --cdp
+</code></pre>
+<p>Sandbox сам берёт свободный порт 19300–19399, данные в <code>~/.codync-dev-agent-console</code>, рабочий
+хост на 19222 и <code>~/.codync</code> не трогает. В приложении: иконка терминала в шапке слева →
+<strong>Agent console</strong>. <code>CODYNC_DEBUG_OPEN=console</code> открывает экран сразу.</p>
+<h2>Решения и открытые вопросы</h2>
+<ul>
+<li><strong>Форк или ветка.</strong> Сейчас — ветка <code>feature/agent-console</code> в клоне upstream. Если проект
+  должен жить отдельно (своё имя, свои релизы), лучше форк с переименованием; если это
+  прототип для upstream — ветка и PR. Это решение за пользователем.</li>
+<li><strong>pi и вход.</strong> Запуск <code>pi</code> не проверялся: по условию задачи нельзя поднимать CLI-агента и
+  упираться в карточку входа. Кнопки «Запустить фазу»/«Продолжить» реализованы через
+  <code>pi-start</code>, но их end-to-end запуск оставлен на пользователя.</li>
+<li><strong>Терминал.</strong> Сейчас открывается системный эмулятор (<code>ptyxis</code>/<code>kgx</code>/<code>xterm</code>), а не встроенный
+  PTY. Встраивание PTY в окно (как в setup-терминале Codync) — следующий шаг, если агенты
+  должны жить в одном окне.</li>
+<li><strong>Автозапуск.</strong> Проверен на этой машине и выключен после проверки. Включать ли его постоянно —
+  решение пользователя. В sandbox unit указывает на debug-бинарь worktree; для постоянной
+  работы нужен установленный <code>codync-host</code> и включение уже из него.</li>
+<li><strong>Другие клиенты.</strong> Экран сделан только для desktop: iOS/Android/TERM не тронуты, потому
+  что это прототип одной машины; для телефона нужен отдельный read-only срез и решение о
+  правах устройства.</li>
+<li><strong>Безопасность.</strong> Методы консоли локальные: они показывают командные строки и каталоги и
+  запускают терминалы. Телефону их не отдаём. Секретов в коде, логах и коммитах нет.</li>
+<li><strong>Версия.</strong> Бампа версии нет: ветка не предназначена для merge в <code>main</code> как релиз.</li>
+</ul>
+<h2>Этап 2: Android-клиент на C++ через Tailscale</h2>
+<p>Оценка и предлагаемый план:</p>
+<ol>
+<li><strong>Транспорт.</strong> <code>codync-host</code> слушает <code>0.0.0.0:19222</code>, но bearer-токен принимает только с
+   loopback. Через tailnet напрямую <code>POST /api</code> не пройдёт. Варианты:</li>
+<li><strong>рекомендуемый:</strong> реализовать в C++ клиентскую сторону <code>/channel</code> — WebSocket + тот же
+     E2E-протокол (X25519, HKDF, ChaCha20-Poly1305), который уже используют iPhone/Android.
+     Tailscale даёт сетевую достижимость, но аутентификация остаётся устройством Codync;</li>
+<li>Tailscale Serve перед хостом: проксирует на loopback, и хост видит локального клиента;
+     тогда достаточно HTTPS + bearer, но появляется доверие к заголовкам/прокси;</li>
+<li>отдельный <code>--bind</code>/scope для tailnet — менять модель безопасности не стоит.</li>
+<li><strong>Крипто и ключи.</strong> Приватный ключ устройства — в Android Keystore: Keystore не умеет
+   X25519, поэтому ключ Codync шифруется AES-GCM ключом из Keystore (StrongBox, где есть), а
+   в памяти живёт расшифрованным только на время сессии. Пароли не в коде и не в логах.</li>
+<li><strong>UI-стек.</strong> Для C++ на Android разумны Qt 6 Quick (готовые ListView, текстовый ввод,
+   IME, accessibility, WebSocket/HTTP, LGPL-динамическая линковка) либо SDL2+Dear ImGui
+   (легче, но слабый мобильный ввод и доступность). Для чата/списка агентов рекомендую
+   Qt Quick; прототип можно собрать на ImGui, если важна минимальная зависимость.</li>
+<li><strong>Минимальный объём этапа 2.</strong> Экран «Агенты/Процессы/Задачи pi» read-only + запуск
+   терминала на компьютере через новый device-метод с отдельным scope; запись (старт/стоп)
+   — только после явного разрешения на компьютере, как сейчас устроены approval-карточки.</li>
+<li><strong>Что переиспользовать.</strong> <code>apps/android/core</code> (Kotlin) уже содержит модели, крипто и
+   транспорт; на первом шаге C++ UI можно поднять через JNI к этому core, а затем перенести
+   протокол в C++ (libsodium/OpenSSL + IXWebSocket/nlohmann). Это снижает риск повторной
+   реализации E2E.</li>
+<li><strong>Сроки.</strong> Каркас Qt + JNI-мост + read-only список агентов/процессов — 1–2 недели;
+   полноценный C++ транспорт и Keystore-обвязка — ещё 2–4 недели; запись/approval — плюс
+   неделя. Точная оценка зависит от того, делаем ли JNI-гибрид или сразу чистый C++.</li>
+</ol>
+<h2>Файлы</h2>
+<ul>
+<li>Код: <code>host/src/console/</code>, <code>host/src/api/console.rs</code>,
+  <code>apps/desktop/src/renderer/views/console/</code>.</li>
+<li>Документация: <code>docs/guides/agent-console.md</code>, этот отчёт.</li>
+<li>E2E: <code>apps/desktop/e2e/console.spec.ts</code>.</li>
+<li>Скриншоты: <code>docs/prototype/screenshots/</code>.</li>
+</ul>
+</html>

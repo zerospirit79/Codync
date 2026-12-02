@@ -80,7 +80,9 @@ function buildHost() {
 
 /** electron-vite leaves Electron running when it stops alone, so the app gets its own process group and stops as a whole. */
 function startApp(env = process.env) {
-  const child = spawn('electron-vite', ['dev'], { env, stdio: 'inherit', shell: windows, detached: !windows })
+  // A Wayland session without XWayland needs `--ozone-platform=wayland` on the app itself.
+  const extra = process.env.CODYNC_ELECTRON_ARGS ? ['--', ...process.env.CODYNC_ELECTRON_ARGS.split(' ')] : []
+  const child = spawn('electron-vite', ['dev', ...extra], { env, stdio: 'inherit', shell: windows, detached: !windows })
   const stop = () => {
     if (windows) return void spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'])
     try {

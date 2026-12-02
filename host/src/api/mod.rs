@@ -3,6 +3,7 @@
 //! direct end-to-end encrypted channel phones use (see `channel`).
 
 mod bots;
+mod console;
 pub mod devices;
 mod events;
 mod files;
@@ -106,6 +107,10 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         ControlFlow::Continue(b) => b,
     };
     let b = match bots::call(hub, caller, method, b).await? {
+        ControlFlow::Break(v) => return Ok(v),
+        ControlFlow::Continue(b) => b,
+    };
+    let b = match console::call(hub, caller, method, b).await? {
         ControlFlow::Break(v) => return Ok(v),
         ControlFlow::Continue(b) => b,
     };
