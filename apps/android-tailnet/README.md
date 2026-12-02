@@ -90,6 +90,39 @@ cd apps/android-tailnet
 
 APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
+## Подписанная release-сборка
+
+Ключ подписи и пароли лежат вне репозитория: `~/.codync-android-keystore/codync-tailnet.jks`
+и `keystore.properties` рядом с ним (оба с правами 600). Gradle берёт путь к
+`keystore.properties` из переменной `CODYNC_KEYSTORE_PROPERTIES` или из ключа
+`codync.keystore.properties` в `local.properties`, иначе использует путь по
+умолчанию выше. Если файла нет, release-сборка собирается без подписи и пишет об
+этом предупреждение.
+
+```sh
+./gradlew :app:assembleRelease
+
+# подпись и сертификат
+$HOME/Android/Sdk/build-tools/37.0.0/apksigner verify --print-certs \
+  app/build/outputs/apk/release/app-release.apk
+```
+
+APK: `app/build/outputs/apk/release/app-release.apk`. Установка поверх прежней
+версии: `adb install -r app/build/outputs/apk/release/app-release.apk`.
+
+Keystore — единственная копия ключа: без него новые версии не установятся поверх
+уже стоящих (Android отвергнет подпись) и приложение придётся удалять. Сохраните
+`.jks` и пароль в надёжном месте; в git они не попадают (`.gitignore`). Если файл
+`keystore.properties` отсутствует, его можно восстановить вручную:
+
+```properties
+storeFile=/home/<user>/.codync-android-keystore/codync-tailnet.jks
+storeType=PKCS12
+storePassword=<пароль>
+keyAlias=codync-tailnet
+keyPassword=<пароль>
+```
+
 C++-ядро отдельно от Android собирается и проверяется на Linux (нужен любой
 C++20-компилятор; в этом окружении использовался переносимый Zig):
 

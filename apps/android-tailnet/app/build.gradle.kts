@@ -1,7 +1,30 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
+}
+
+// Release signing material lives outside the repository, in
+// ~/.codync-android-keystore. Point at another file with
+// CODYNC_KEYSTORE_PROPERTIES or codync.keystore.properties in local.properties.
+// Without the file a release build is assembled unsigned and says so.
+val signingPropertiesFile: File? = run {
+    val localProperties = Properties().apply {
+        val file = rootProject.projectDir.resolve("local.properties")
+        if (file.isFile) file.inputStream().use { load(it) }
+    }
+    val configured = System.getenv("CODYNC_KEYSTORE_PROPERTIES")
+        ?: localProperties.getProperty("codync.keystore.properties")
+    listOfNotNull(
+        configured?.let { rootProject.projectDir.resolve(it) },
+        File(System.getProperty("user.home"), ".codync-android-keystore/keystore.properties"),
+    ).firstOrNull { it.isFile }
+}
+
+val signingProperties = Properties().apply {
+    signingPropertiesFile?.inputStream()?.use { load(it) }
 }
 
 android {
@@ -13,8 +36,8 @@ android {
         applicationId = "com.zerospirit79.codync.tailnet"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
 
         ndk {
             // Phones on the tailnet, and an x86_64 emulator for a local check.
@@ -33,6 +56,25 @@ android {
         compose = true
     }
 
+    signingConfigs {
+        if (signingPropertiesFile != null) {
+            create("release") {
+                storeFile = rootProject.projectDir.resolve(signingProperties.getProperty("storeFile"))
+                storePassword = signingProperties.getProperty("storePassword")
+                keyAlias = signingProperties.getProperty("keyAlias")
+                keyPassword = signingProperties.getProperty("keyPassword")
+                storeType = signingProperties.getProperty("storeType") ?: "PKCS12"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -44,6 +86,15 @@ android {
 }
 
 kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+
+if (signingPropertiesFile == null) {
+    logger.warn(
+        "Release signing is not configured: no keystore.properties found (checked " +
+            "CODYNC_KEYSTORE_PROPERTIES, codync.keystore.properties in local.properties, " +
+            "~/.codync-android-keystore/keystore.properties); " +
+            ":app:assembleRelease will produce an UNSIGNED apk.",
+    )
+}
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2026.09.00")

@@ -6,3 +6,8 @@ app/build/
 *.iml
 .idea/
 .kotlin/
+
+# Release signing material never goes into git
+keystore.properties
+*.jks
+*.keystore
