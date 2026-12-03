@@ -174,6 +174,15 @@ Categories=Development;
 MimeType=x-scheme-handler/codync;x-scheme-handler/com.pokai.codync;
 StartupWMClass=Codync
 EOF
+  # Register the codync:// and com.pokai.codync:// handlers: without this a browser's
+  # sign-in redirect ends up in "no application can open com.pokai.codync://callback".
+  if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$data/applications" >/dev/null 2>&1 || true
+  fi
+  if command -v xdg-mime >/dev/null; then
+    xdg-mime default com.pokai.Codync.desktop x-scheme-handler/codync >/dev/null 2>&1 || true
+    xdg-mime default com.pokai.Codync.desktop x-scheme-handler/com.pokai.codync >/dev/null 2>&1 || true
+  fi
   say "Installed the Codync desktop app to $BIN_DIR/codync"
   if command -v ldconfig >/dev/null && ! ldconfig -p 2>/dev/null | grep -q libfuse.so.2; then
     echo "   AppImages need FUSE 2 to start (Ubuntu: sudo apt install libfuse2t64)."
