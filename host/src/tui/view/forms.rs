@@ -3,11 +3,12 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
 
-use super::super::app::{App, COLORS, Editor, FIELDS, Field, Form, GroupField, GroupForm, SHAPES, tilde};
+use super::super::app::{App, Bot, COLORS, Editor, FIELDS, Field, Form, GroupField, GroupForm, SHAPES, Threads, tilde};
 use super::super::l10n::tr;
 use super::super::manage::Page;
-use super::super::md::{truncate, width as w};
+use super::super::md::{truncate, width as w, wrap};
 use super::super::sheets::page_tabs;
 use super::buffer::{centered, frame_box, put, put_line, restyle, rput, u};
 use super::chat::composer_lines;
@@ -15,6 +16,41 @@ use super::overlay::input_line;
 use super::set_cursor;
 use super::style::{FACE, avatar, bot_color, face_style, theme};
 use super::time::{MONTHS, local, month_day};
+use crate::store::WorktreeMode;
+use codync_mem::compaction::Threshold;
+
+/// A worktree mode's name and its one line.
+fn worktree_mode_text(mode: WorktreeMode) -> (&'static str, &'static str) {
+    match mode {
+        WorktreeMode::Off => ("Off", "Threads work in the project itself"),
+        WorktreeMode::SideBySide => {
+            ("Side by side", "A thread gets its own worktree when another thread works in the same repository")
+        }
+        WorktreeMode::Always => {
+            ("Always", "Every thread works in a worktree of its own; your checkout is never touched")
+        }
+    }
+}
+
+/// A folder's last name, the whole path when it has none.
+fn folder_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// A switch field's value.
+fn switch(on: bool) -> &'static str {
+    if on { "◉ On   ○ Off" } else { "○ On   ◉ Off" }
+}
+
+/// A compaction threshold as the apps name it: a choice, or the size as "120K".
+fn compaction_label(at: Threshold) -> String {
+    match at {
+        Threshold::Off => tr("Auto (default)").into_owned(),
+        Threshold::Early => tr("Early").into_owned(),
+        Threshold::NearLimit => tr("Near the limit").into_owned(),
+        Threshold::Tokens(n) => format!("{}K", n / 1000),
+    }
+}
 
 /// "created by Lead · Oct 20" for a bot another bot created (`chat::manage`).
 fn created_by(app: &App, id: &str) -> Option<String> {
@@ -22,6 +58,80 @@ fn created_by(app: &App, id: &str) -> Option<String> {
     let creator = app.bots.get(bot.created_by.as_deref()?).map_or("a bot", |b| b.name.as_str());
     let (month, day) = month_day(local(bot.created_at).0);
     Some(format!("created by {creator} · {} {day}", MONTHS[month]))
+}
+
+/// The rows under the fields: the help, up to two, and the buttons.
+const FOOTER: u16 = 3;
+
+/// The rows a field's value takes.
+fn field_rows(field: Field) -> u16 {
+    if field == Field::Instructions { 3 } else { 1 }
+}
+
+/// The line under the fields: why saving failed, else what the focused field does.
+fn field_help(app: &App, f: &Form, agent_name: &str) -> Option<(String, Style)> {
+    let t = theme();
+    if let Some(e) = &f.error {
+        return Some((e.clone(), t.red));
+    }
+    let line = match f.current() {
+        Field::Agent => {
+            let using = app.bots.get(&f.bot_id).and_then(|b| super::fallbacks::using_line(app, b))?;
+            return Some((format!("{using} · b switches back"), t.amber));
+        }
+        Field::Fast => match app.bots.get(&f.bot_id).and_then(Bot::fast_refusal) {
+            Some(why) => return Some((why, t.amber)),
+            None => tr("Faster replies for more usage, on models that offer it (Claude Code, Codex)").into_owned(),
+        },
+        Field::Computer => tr("Set up on the computer: Codync → Settings → Computer access").into_owned(),
+        Field::Fallbacks => tr("If {agent} runs out of usage or can't answer, the bot carries on with the next one. Chat, memory and workspace carry over.")
+            .replace("{agent}", agent_name),
+        Field::SelfFallbacks => {
+            tr("Let the bot change its fallbacks: it can set this list itself, for example when you ask it to.").into_owned()
+        }
+        Field::Advisor => {
+            tr("The chat plans and hands work on; threads run on an agent of their own, with its own fallbacks.").into_owned()
+        }
+        Field::ThreadFallbacks => {
+            let agent = f.thread_agent.as_ref().map(|a| app.agent_name(&a.backend)).unwrap_or_default();
+            tr("If {agent} runs out of usage or can't answer, threads carry on with the next one.").replace("{agent}", &agent)
+        }
+        Field::Approvals => {
+            let choice = app.approval(f);
+            [choice.note.unwrap_or_default(), tr(choice.detail).into_owned()].join(" ").trim().to_owned()
+        }
+        Field::Compaction if f.compaction.is_none() => tr("Claude Code and Codex bots only").into_owned(),
+        Field::Compaction => {
+            let about = tr(
+                "Auto leaves it to the agent, which summarizes once the chat fills up. The others have Codync do it sooner.",
+            );
+            let sizes = f.compaction_sizes.as_ref().map_or_else(
+                || tr("Sizes show after the bot's next reply").into_owned(),
+                |s| format!("{} {}K–{}K", tr("Or type a size in K:"), s.min / 1000, s.max / 1000),
+            );
+            [about.into_owned(), sizes].join(" ")
+        }
+        Field::ThreadWorktrees => {
+            tr("Threads that work at once in this repository each get their own branch.").into_owned()
+        }
+        Field::SlowNearLimit => {
+            tr("Over 75% of the agent's usage limit, run one thread at a time. Off: up to Threads at once.").into_owned()
+        }
+        Field::WorktreeMode => tr(worktree_mode_text(f.worktree_mode).1).into_owned(),
+        Field::SharedFolders => {
+            tr("Linked into each new worktree, so installed packages don't have to be installed again.").into_owned()
+        }
+        Field::Team => {
+            tr("Let this bot create bots and change any bot's setup, its own included. The bots it creates can too.").into_owned()
+        }
+        Field::Network => tr("Offered to the network: bots on your other computers can see and message this bot.").into_owned(),
+        Field::Assistants => {
+            tr("Reachable by cloud assistants: ChatGPT or Claude in your Codync account can see and message this bot.")
+                .into_owned()
+        }
+        _ => return None,
+    };
+    Some((line, t.dim))
 }
 
 pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
@@ -39,25 +149,45 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
         put(buf, inner.x + 1, inner.y + 9, 16, COLORS[f.color], t.secondary.patch(t.panel));
         put(buf, inner.x + 1, inner.y + 10, 16, SHAPES[f.shape], t.dim.patch(t.panel));
     }
-    let label_w = 13u16;
+    let label_w = 20u16;
     let vx = fx + label_w;
     let vw = inner.right().saturating_sub(vx);
     let mut y = inner.y + 1;
     let agent_name = app.agent_name(&f.backend);
-    for (i, field) in FIELDS.iter().enumerate() {
+    // The form can outgrow the terminal: it starts as far down as keeps the focused field in sight.
+    let room = inner.bottom().saturating_sub(FOOTER).saturating_sub(y);
+    let shown = |field: &Field| app.field_shown(f, *field);
+    let height = |fields: &[Field]| fields.iter().filter(|x| shown(x)).map(|x| field_rows(*x) + 1).sum::<u16>();
+    let mut first = 0;
+    while first < f.field && height(&FIELDS[first..f.field]) >= room {
+        first += 1;
+    }
+    for (i, field) in FIELDS.iter().enumerate().skip(first).filter(|(_, field)| shown(field)) {
         let active = i == f.field;
         let base = if active { t.sel } else { t.panel };
         let lab = match field {
             Field::Name => "Name",
             Field::Instructions => "Instructions",
             Field::Agent => "Agent",
+            Field::LoginProfile => "Login profile",
             Field::Model => "Model",
             Field::ModelOptions => "Options",
             Field::Fast => "Fast mode",
             Field::Fallbacks => "Fallbacks",
             Field::SelfFallbacks => "Bot edits",
+            Field::Advisor => "Advisor mode",
+            Field::ThreadAgent => "Threads' agent",
+            Field::ThreadFallbacks => "Threads' fallbacks",
+            Field::Projects => "Projects",
+            Field::SharedFolders => "Shared folders",
+            Field::WorktreeMode => "Worktree mode",
+            Field::Folder if f.projects.is_some() => "Own folder",
             Field::Folder => "Workspace",
+            Field::MaxThreads => "Threads at once",
+            Field::ThreadWorktrees => "Worktree per thread",
+            Field::SlowNearLimit => "Slow down near usage limit",
             Field::Approvals => "Approvals",
+            Field::Compaction => "Summarize",
             Field::Notify => "Notify",
             Field::Computer => "Use computer",
             Field::Team => "Manage team",
@@ -70,7 +200,7 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
         };
         let label = tr(lab);
         put(buf, fx, y, label_w, &label, if active { t.bold } else { t.secondary }.patch(t.panel));
-        let rows = if *field == Field::Instructions { 3 } else { 1 };
+        let rows = field_rows(*field);
         if active {
             restyle(buf, Rect::new(vx.saturating_sub(1), y, vw + 1, rows), t.sel);
         }
@@ -106,7 +236,7 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
             }
             Field::Model => {
                 text_field(buf, &f.model, "default", y);
-                let hint = match app.models.get(&f.backend) {
+                let hint = match app.models_for(&f.backend, f.login_profile.as_deref()) {
                     Some(None) => "loading models…".to_owned(),
                     Some(Some(list)) if !list.is_empty() => {
                         let id = f.model.text.trim();
@@ -121,22 +251,23 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
                 }
             }
             Field::Fast => {
-                let s = if f.fast { "◉ On   ○ Off" } else { "○ On   ◉ Off" };
+                let s = switch(f.fast);
                 // Known once the agent's model list loads, or once the bot's own sessions say.
                 let saved = app.bots.get(&f.bot_id).filter(|b| b.backend == f.backend);
-                let offered = match app.models.get(&f.backend) {
-                    _ if saved.is_some_and(super::super::app::Bot::fast_shown) => "",
-                    Some(Some(_)) if !app.fast_mode.contains(&f.backend) => "  · not offered by this agent",
+                let offered = match app.models_for(&f.backend, f.login_profile.as_deref()) {
+                    _ if saved.is_some_and(Bot::fast_shown) => "",
+                    Some(Some(_)) if !app.has_fast_mode(&f.backend, f.login_profile.as_deref()) => {
+                        "  · not offered by this agent"
+                    }
                     _ => "",
                 };
                 put(buf, vx, y, vw, &format!("{s}{offered}"), t.text.patch(base));
             }
             Field::ModelOptions => {
-                let offered = app.model_settings(&f.backend, f.model.text.trim());
+                let offered = app.model_settings(&f.backend, f.login_profile.as_deref(), f.model.text.trim());
                 if offered.is_empty() {
                     let error = app
-                        .models
-                        .get(&f.backend)
+                        .models_for(&f.backend, f.login_profile.as_deref())
                         .and_then(Option::as_ref)
                         .and_then(|models| models.iter().find(|m| m.id == f.model.text.trim()))
                         .and_then(|model| model.options_error.as_deref());
@@ -145,13 +276,19 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
                 let mut x = vx;
                 for (j, o) in offered.iter().enumerate() {
                     let picked = f.model_options().and_then(|p| p.get(&o.id));
-                    let chosen = picked.or(o.default.as_ref());
-                    let name = chosen
-                        .map(|v| o.values.iter().find(|(id, _)| id == v).map_or(v.as_str(), |(_, name)| name.as_str()));
-                    let value = match (picked, name) {
-                        (None, Some(name)) => format!("default · {name}"),
-                        (_, Some(name)) => name.to_owned(),
-                        _ => "default".to_owned(),
+                    let value = if o.reasoning && !o.values.is_empty() {
+                        // The effort names the level in use, never "default".
+                        o.values[o.shown_level(picked.map(String::as_str))].1.clone()
+                    } else {
+                        let chosen = picked.or(o.default.as_ref());
+                        let name = chosen.map(|v| {
+                            o.values.iter().find(|(id, _)| id == v).map_or(v.as_str(), |(_, name)| name.as_str())
+                        });
+                        match (picked, name) {
+                            (None, Some(name)) => format!("default · {name}"),
+                            (_, Some(name)) => name.to_owned(),
+                            _ => "default".to_owned(),
+                        }
                     };
                     let item = format!("{} ‹{value}›", o.name);
                     let s = if active && j == f.sub { t.bold.add_modifier(Modifier::UNDERLINED) } else { t.text };
@@ -164,15 +301,37 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
             }
             Field::Agent => {
                 put(buf, vx, y, vw, &format!("‹ {agent_name} ›"), t.text.patch(base));
-                if let Some(note) = app.bots.get(&f.bot_id).and_then(|b| super::fallbacks::rest_note(b, &f.backend)) {
+                let bot = app.bots.get(&f.bot_id);
+                if let Some(note) =
+                    bot.and_then(|b| super::fallbacks::rest_note(b, &f.backend, f.login_profile.as_deref()))
+                {
                     rput(buf, inner.right(), y, &note, t.amber.patch(base));
                 }
             }
-            Field::Fallbacks => {
+            Field::LoginProfile => {
+                let own = app
+                    .login_profiles(&f.backend)
+                    .into_iter()
+                    .flatten()
+                    .find(|a| a["id"].as_str() == f.login_profile.as_deref());
+                let name = match (&f.login_profile, own.and_then(|a| a["name"].as_str())) {
+                    (None, _) => app.default_login_profile_name(&f.backend),
+                    (Some(_), Some(name)) => name.to_owned(),
+                    (Some(_), None) => tr("New login profile").into_owned(),
+                };
+                put(buf, vx, y, vw, &format!("‹ {name} ›"), t.text.patch(base));
+                if f.login_profile.is_some() && own.is_none_or(|a| a["signedIn"] != true) {
+                    rput(buf, inner.right(), y, &tr("Not signed in"), t.amber.patch(base));
+                }
+            }
+            Field::Fallbacks | Field::ThreadFallbacks => {
                 let bot = app.bots.get(&f.bot_id);
+                // "In use" is the chat's step: Advisor mode's threads each run their own.
+                let chat = *field == Field::Fallbacks;
+                let list = if chat { &f.fallbacks } else { &f.thread_fallbacks };
                 let mut items: Vec<String> =
-                    f.fallbacks.iter().enumerate().map(|(j, x)| super::fallbacks::step_item(app, bot, j, x)).collect();
-                if f.fallbacks.len() < crate::agent::fallback::MAX_FALLBACKS {
+                    list.iter().enumerate().map(|(j, x)| super::fallbacks::step_item(app, bot, j, x, chat)).collect();
+                if list.len() < crate::agent::fallback::MAX_FALLBACKS {
                     items.push("+ add".into());
                 }
                 let mut x = vx;
@@ -186,8 +345,90 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
                 }
             }
             Field::SelfFallbacks => {
-                let s = if f.self_fallbacks { "◉ On   ○ Off" } else { "○ On   ◉ Off" };
-                put(buf, vx, y, vw, s, t.text.patch(base));
+                put(buf, vx, y, vw, switch(f.self_fallbacks), t.text.patch(base));
+            }
+            Field::Advisor => {
+                put(buf, vx, y, vw, switch(f.thread_agent.is_some()), t.text.patch(base));
+            }
+            Field::ThreadAgent => {
+                if let Some(agent) = &f.thread_agent {
+                    let label = super::fallbacks::step_label(app, agent);
+                    put(buf, vx, y, vw, &format!("‹ {label} ›"), t.text.patch(base));
+                    let bot = app.bots.get(&f.bot_id);
+                    if let Some(note) =
+                        bot.and_then(|b| super::fallbacks::rest_note(b, &agent.backend, agent.login_profile.as_deref()))
+                    {
+                        rput(buf, inner.right(), y, &note, t.amber.patch(base));
+                    }
+                }
+            }
+            Field::Projects => {
+                let list = f.projects.as_deref().unwrap_or_default();
+                let mut items: Vec<String> = list.iter().map(|p| folder_name(p)).collect();
+                if let Some(first) = items.first_mut() {
+                    *first = format!("{first} · {}", tr("Default"));
+                }
+                let mut x = vx;
+                for (j, item) in items.iter().chain([&"+ add".to_owned()]).enumerate() {
+                    let picked = active && j == f.sub && j < list.len();
+                    let s = if picked { t.bold.add_modifier(Modifier::UNDERLINED) } else { t.text };
+                    if x + u(w(item)) >= inner.right() {
+                        put(buf, x, y, 2, "…", t.dim.patch(base));
+                        break;
+                    }
+                    x = put(buf, x, y, u(w(item)), item, s.patch(base)) + 2;
+                }
+                // The picked one's full path, on the line under the field.
+                if let Some(path) = list.get(f.sub).filter(|_| active)
+                    && y + 1 < inner.bottom().saturating_sub(FOOTER)
+                {
+                    put(buf, vx, y + 1, vw, &tilde(path, &app.home), t.dim.patch(t.panel));
+                }
+            }
+            Field::SharedFolders => {
+                let project = app.shared_project(f).unwrap_or_default();
+                let names =
+                    f.shared_folders.as_ref().and_then(|s| s.get(project)).map(Vec::as_slice).unwrap_or_default();
+                let typing = !f.shared_name.text.is_empty();
+                let mut x = vx;
+                for (j, name) in names.iter().enumerate() {
+                    let picked = active && !typing && j == f.sub;
+                    let s = if picked { t.bold.add_modifier(Modifier::UNDERLINED) } else { t.text };
+                    if x + u(w(name)) >= inner.right() {
+                        put(buf, x, y, 2, "…", t.dim.patch(base));
+                        break;
+                    }
+                    x = put(buf, x, y, u(w(name)), name, s.patch(base)) + 2;
+                }
+                if active || names.is_empty() {
+                    let room = inner.right().saturating_sub(x);
+                    let e = &f.shared_name;
+                    let (text, style) = match (e.text.as_str(), names.is_empty()) {
+                        ("", true) => ("node_modules", t.dim),
+                        ("", false) => ("+ add", t.dim),
+                        (typed, _) => (typed, t.bold),
+                    };
+                    let end = put(buf, x, y, room, text, style.patch(base));
+                    if active {
+                        set_cursor(Position::new(
+                            if e.text.is_empty() { x } else { end.min(x + u(w(&e.text[..e.cursor]))) },
+                            y,
+                        ));
+                    }
+                }
+                // Whose folders these are.
+                let name = folder_name(project);
+                if usize::from(x.saturating_sub(vx)) + w(&name) + 16 < usize::from(vw) {
+                    rput(buf, inner.right(), y, &name, t.dim.patch(base));
+                }
+            }
+            Field::WorktreeMode => {
+                let label = tr(worktree_mode_text(f.worktree_mode).0);
+                put(buf, vx, y, vw, &format!("‹ {label} ›"), t.text.patch(base));
+            }
+            Field::Folder if f.projects.is_some() => {
+                let home = app.bots.get(&f.bot_id).map(|b| tilde(&b.cwd, &app.home)).unwrap_or_default();
+                put(buf, vx, y, vw, &truncate(&home, usize::from(vw)), t.text.patch(base));
             }
             Field::Folder => {
                 put(
@@ -198,32 +439,52 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
                     &format!(
                         "{}  ▸",
                         truncate(
-                            &if f.cwd.is_empty() {
-                                tr("Personal workspace").into_owned()
-                            } else {
-                                tilde(&f.cwd, &app.home)
-                            },
+                            &if f.cwd.is_empty() { tr("Own folder").into_owned() } else { tilde(&f.cwd, &app.home) },
                             usize::from(vw.saturating_sub(4))
                         )
                     ),
                     t.text.patch(base),
                 );
+                // Of the folder the bot has: one picked here and not saved yet isn't known.
+                let saved = app.bots.get(&f.bot_id).filter(|b| f.cwd == if b.managed_workspace { "" } else { &b.cwd });
+                if let Some(line) = saved.and_then(Bot::git_line)
+                    && y + 1 < inner.bottom().saturating_sub(FOOTER)
+                {
+                    put(buf, vx, y + 1, vw, &tr(line), t.dim.patch(t.panel));
+                }
+            }
+            Field::MaxThreads => {
+                let n = match f.max_threads {
+                    Some(Threads::AtMost(n)) => n.to_string(),
+                    Some(Threads::Unlimited) => tr("Unlimited").into_owned(),
+                    None => String::new(),
+                };
+                put(buf, vx, y, vw, &format!("‹ {n} ›"), t.text.patch(base));
+            }
+            Field::SlowNearLimit => {
+                put(buf, vx, y, vw, switch(f.slow_near_limit == Some(true)), t.text.patch(base));
+            }
+            Field::ThreadWorktrees => {
+                put(buf, vx, y, vw, switch(f.thread_worktrees == Some(true)), t.text.patch(base));
             }
             Field::Approvals => {
                 let label = app.approval(f).label;
                 put(buf, vx, y, vw, &format!("‹ {} ›", tr(&label)), t.text.patch(base));
             }
+            Field::Compaction => {
+                let (value, style) = match f.compaction {
+                    Some(at) => (format!("‹ {} ›", compaction_label(at)), t.text),
+                    None => ("—".to_owned(), t.dim),
+                };
+                put(buf, vx, y, vw, &value, style.patch(base));
+            }
             Field::Computer => {
-                let s = if f.computer { "◉ On   ○ Off" } else { "○ On   ◉ Off" };
+                let s = switch(f.computer);
                 let status = super::computer_access::status(&app.screen, app.online);
                 put(buf, vx, y, vw, &format!("{s}  · {status}"), t.text.patch(base));
             }
             Field::Team => {
-                let s = match f.manage_team {
-                    Some(true) => "◉ On   ○ Off",
-                    Some(false) => "○ On   ◉ Off",
-                    None => "Needs a newer Codync host",
-                };
+                let s = f.manage_team.map_or("Needs a newer Codync host", switch);
                 put(buf, vx, y, vw, s, t.text.patch(base));
             }
             Field::Network | Field::Assistants => {
@@ -232,11 +493,7 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
                 } else {
                     (f.reachable_by_assistants, app.network["assistants"] == true, "cloud assistants are off here")
                 };
-                let s = match on {
-                    Some(true) => "◉ On   ○ Off",
-                    Some(false) => "○ On   ◉ Off",
-                    None => "Needs a newer Codync host",
-                };
+                let s = on.map_or("Needs a newer Codync host", switch);
                 let s = if on.is_some() && !applies { format!("{s}  · {}", tr(off_here)) } else { s.into() };
                 put(buf, vx, y, vw, &s, t.text.patch(base));
             }
@@ -274,53 +531,17 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
             }
         }
         y += rows + 1;
-        if y >= inner.bottom().saturating_sub(2) {
+        if y >= inner.bottom().saturating_sub(FOOTER) {
             break;
         }
     }
     let by = inner.bottom() - 1;
-    if let Some(e) = &f.error {
-        put(buf, inner.x, by - 1, inner.width, e, t.red.patch(t.panel));
-    } else if f.current() == Field::Fast {
-        let refusal = app.bots.get(&f.bot_id).and_then(super::super::app::Bot::fast_refusal);
-        let (line, style) = match refusal {
-            Some(why) => (why, t.amber),
-            None => {
-                (tr("Faster replies for more usage, on models that offer it (Claude Code, Codex)").into_owned(), t.dim)
-            }
-        };
-        put(buf, inner.x, by - 1, inner.width, &line, style.patch(t.panel));
-    } else if f.current() == Field::Computer {
-        put(
-            buf,
-            inner.x,
-            by - 1,
-            inner.width,
-            &tr("Set up on the computer: Codync → Settings → Computer access"),
-            t.dim.patch(t.panel),
-        );
-    } else if f.current() == Field::Fallbacks {
-        let line = tr("If {agent} runs out of usage or can't answer, the bot carries on with the next one. Chat, memory and workspace carry over.")
-            .replace("{agent}", &agent_name);
-        put(buf, inner.x, by - 1, inner.width, &line, t.dim.patch(t.panel));
-    } else if f.current() == Field::SelfFallbacks {
-        let line = tr("Let the bot change its fallbacks: it can set this list itself, for example when you ask it to.");
-        put(buf, inner.x, by - 1, inner.width, &line, t.dim.patch(t.panel));
-    } else if f.current() == Field::Approvals {
-        let choice = app.approval(f);
-        let line = [choice.note.unwrap_or_default(), tr(choice.detail).into_owned()].join(" ");
-        put(buf, inner.x, by - 1, inner.width, line.trim(), t.dim.patch(t.panel));
-    } else if f.current() == Field::Team {
-        let line =
-            "Let this bot create bots and change any bot's setup, its own included. The bots it creates can too.";
-        put(buf, inner.x, by - 1, inner.width, line, t.dim.patch(t.panel));
-    } else if f.current() == Field::Network {
-        let line = tr("Offered to the network: bots on your other computers can see and message this bot.");
-        put(buf, inner.x, by - 1, inner.width, &line, t.dim.patch(t.panel));
-    } else if f.current() == Field::Assistants {
-        let line =
-            tr("Reachable by cloud assistants: ChatGPT or Claude in your Codync account can see and message this bot.");
-        put(buf, inner.x, by - 1, inner.width, &line, t.dim.patch(t.panel));
+    if let Some((line, style)) = field_help(app, f, &agent_name) {
+        let lines = wrap(&[Span::styled(line, style.patch(t.panel))], usize::from(inner.width), &[], &[]);
+        let shown = &lines[..lines.len().min(usize::from(FOOTER - 1))];
+        for (j, l) in shown.iter().enumerate() {
+            put_line(buf, inner.x, by.saturating_sub(u(shown.len() - j)), inner.width, l);
+        }
     }
     let save = if f.saving {
         " … Saving "
@@ -332,18 +553,31 @@ pub(super) fn form_view(buf: &mut Buffer, area: Rect, app: &App, f: &Form) {
     let x = put(buf, inner.x, by, 14, save, t.btn_primary) + 1;
     put(buf, x, by, 12, " esc Cancel ", t.text.patch(t.btn).add_modifier(Modifier::BOLD));
     let hint = match f.current() {
-        Field::Folder => "↵ project folder · backspace personal · tab next field",
+        Field::Folder if f.projects.is_some() => "c copy · tab next field",
+        Field::Folder => "↵ project folder · backspace own folder · tab next field",
+        Field::Projects => "←→ pick · ↵ add · d make default · x remove · tab next",
+        Field::SharedFolders => "type a name ↵ add · ←→ pick · ⌫ remove · tab next",
         Field::Connectors => "←→ move · space toggle · tab next",
         Field::ModelOptions => "←→ move · space change · tab next",
         Field::Skills => "←→ move · space toggle · i details · tab next",
         Field::Agent => "←→ change · ↵ install / sign in · tab next",
+        Field::LoginProfile => "←→ change · ↵ add login profile · tab next",
         Field::Model => "←→ pick a model · or type its id",
-        Field::Fallbacks => "←→ pick · space add / model · a agent · [ ] move · x remove",
+        Field::Fallbacks | Field::ThreadFallbacks => {
+            "←→ pick · space add / model · a agent · c login profile · [ ] move · x remove"
+        }
+        Field::ThreadAgent => "←→ agent · space model · c login profile · tab next",
         Field::Fast
         | Field::SelfFallbacks
+        | Field::Advisor
+        | Field::MaxThreads
+        | Field::SlowNearLimit
+        | Field::ThreadWorktrees
+        | Field::WorktreeMode
         | Field::Color
         | Field::Shape
         | Field::Approvals
+        | Field::Compaction
         | Field::Notify
         | Field::Computer
         | Field::Team
@@ -414,11 +648,7 @@ pub(super) fn group_view(buf: &mut Buffer, area: Rect, app: &App, g: &GroupForm)
         put(buf, inner.x, y, 2, if on { "☑" } else { "☐" }, if on { t.bold } else { t.dim }.patch(base));
         put_line(buf, inner.x + 2, y, 2, &avatar(app, b));
         put(buf, inner.x + 5, y, inner.width / 2, &b.name, if sel { t.bold } else { t.text }.patch(base));
-        let folder = if b.managed_workspace {
-            "personal".to_owned()
-        } else {
-            std::path::Path::new(&b.cwd).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
-        };
+        let folder = b.work_folder().map_or_else(|| "own folder".to_owned(), folder_name);
         rput(buf, inner.right(), y, &truncate(&folder, usize::from(inner.width / 3)), t.dim.patch(base));
     }
     let by = inner.bottom() - 1;

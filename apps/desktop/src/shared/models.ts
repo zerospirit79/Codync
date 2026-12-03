@@ -1,5 +1,8 @@
 import type { ArtifactCard } from './artifacts'
 import type { CallLine } from './calls'
+import { normalizeDevServer, type DevServer } from './dev-servers.ts'
+import { chatDot, type Dot } from './dot.ts'
+import { normalizeMaxThreads, normalizeOutside, normalizeWork, wireMaxThreads, type MaxThreads, type OutsideStatus, type WorkTask } from './work.ts'
 
 // Wire types for codync-host (see host/src/api/). Field names match the
 // host's camelCase JSON. Timestamps are epoch milliseconds.
@@ -18,8 +21,10 @@ export interface Bot {
   avatarShape: string
   backend: string
   command?: string | null
+  /** The login profile it runs on; absent for the login the computer already has. */
+  loginProfile?: string | null
   cwd: string
-  /** Host-allocated personal workspace rather than a user-selected project. */
+  /** The bot's own folder, which the host made and keeps versions of, rather than a project the user chose. */
   managedWorkspace: boolean
   /** `ask` or `auto`: whether Codync asks about what the agent asks, or approves it. */
   permission: string
@@ -39,10 +44,16 @@ export interface Bot {
   fallbacks: Fallback[]
   /** The bot may set its own fallbacks; null from an older host (no fallbacks there). */
   selfFallbacks: boolean | null
+  /** Advisor mode: the agent its threads run on, null when they run on the bot's own. */
+  threadAgent: Fallback | null
+  /** In Advisor mode, the threads' fallbacks; null from an older host (no Advisor mode there). */
+  threadFallbacks: Fallback[] | null
   /** The fallback the bot is on right now; null on its own agent. */
   agentStep: AgentStep | null
   /** Agents of its chain (its own included) resting now; one whose `until` passed isn't. */
   resting: Resting[]
+  /** What it keeps running (`dev-servers.ts`). */
+  devServers: DevServer[]
   pinned: boolean
   /** The computer's lead bot: the host makes the first, and the user may pick another (`setLead`) or delete it. Placed in the roster like any bot, never hidden. */
   lead: boolean
@@ -51,9 +62,13 @@ export interface Bot {
   /** The roster section the user put it in (`Work`, `Personal`); none when absent. */
   section?: string
   hidden: boolean
+  /** The computer's box for threads without a bot: an agent on its own. Never a bot to the user. */
+  plain: boolean
   notify?: boolean | null
   connectors: string[]
   skills: string[]
+  /** The `/` commands of the agent it runs on now, as the agent lists them; none for a group. */
+  agentCommands: AgentCommand[]
   /** The bot can see and operate the computer's desktop. */
   computer: boolean
   /** The bot can create bots (which can too) and change any bot's setup (the built-in `manage` tools); null from an older host. */
@@ -70,6 +85,10 @@ export interface Bot {
   harnessMemory: boolean | null
   /** The harness keeps one memory for all its sessions that Codync can't turn off (Hermes Agent, Gemini CLI): every bot on it shares it. */
   harnessMemoryShared: boolean
+  /** When Codync summarizes the chat ahead of time; null where it doesn't (an agent it can't ask, an older host). */
+  compaction: CompactionThreshold | null
+  /** The sizes the chat's window allows; null until its agent has told the window. */
+  compactionTokens: CompactionSizes | null
   /** Moves whenever memory changes, so an open memory screen fetches it again. */
   memoryRev: number
   autoName: boolean
@@ -79,12 +98,49 @@ export interface Bot {
   activity: string
   startedAt?: number | null
   workingChat?: string | null
+  /** Its box (`work.ts`): the live and waiting tasks in dispatch order, then those ended in the last day; none from
+   * a host before the box. */
+  work: WorkTask[]
+  /** The most threads it runs at once, 1 to 6 or `unlimited`; null from a host before the box. */
+  maxThreads: MaxThreads
+  /** A thread that starts while another of the bot's works in the same git repository gets a worktree of its own;
+   * null from a host before worktrees. */
+  threadWorktrees: boolean | null
+  /** Over 75% of its agent's usage limit it runs one thread at a time (waiting tasks say `wait.kind` usage); off, up
+   * to `maxThreads`. Null from a host before the setting. */
+  slowNearLimit: boolean | null
+  /** The bot's folder is in a git repository: where `threadWorktrees` matters. */
+  gitRepo: boolean
+  /** The user's folders it sends work to, the first its default; empty from a host before projects (`hello.projects`),
+   * whose `cwd` is still the bot's one folder. */
+  projects: string[]
+  /** Whether each of `projects`, in the same order, is in a git repository: where `worktreeMode` matters. */
+  projectGitRepos: boolean[]
+  /** When its threads get a worktree; null from a host before projects (it has `threadWorktrees`). */
+  worktreeMode: WorktreeMode | null
+  /** Per project (its path), the folders of its main checkout linked into each new worktree of it (`node_modules`);
+   * null from a host before them (`hello.worktreeFill`). */
+  sharedFolders: Record<string, string[]> | null
+  /** Git is on the bot's computer; a host that doesn't say counts as having it. */
+  gitInstalled: boolean
+  /** How it stands outside its chat (`outsideStatus`); null from a host before it. `status` is the chat's alone. */
+  outside: OutsideStatus | null
   unread: number
+  /** How many of `unread` are cards waiting on the user. 0 from an older host. */
+  waiting: number
+  /** The chat's one notification dot (`dot.ts`): amber while a card waits, else the ink while something is unread;
+   * from a host before dots, read from `unread` and `waiting`. */
+  dot: Dot | null
   lastMessage?: string | null
   lastAt: number
 }
 
 /** Lenient: a host that is a little newer or older than the app still yields a usable bot. */
+/** The messages in a bot's badge the user hasn't read: what `markRead` clears (waiting cards stay counted). */
+export function unseen(bot: Pick<Bot, 'unread' | 'waiting'>): number {
+  return bot.unread - bot.waiting
+}
+
 export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
   const createdAt = raw.createdAt ?? 0
   return {
@@ -97,6 +153,7 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     avatarShape: raw.avatarShape ?? 'blob',
     backend: raw.backend ?? 'custom',
     command: raw.command ?? null,
+    loginProfile: raw.loginProfile ?? null,
     cwd: raw.cwd ?? '',
     managedWorkspace: raw.managedWorkspace ?? false,
     permission: raw.permission ?? 'ask',
@@ -108,14 +165,19 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     fastModeIssue: raw.fastModeIssue ?? null,
     fallbacks: raw.fallbacks ?? [],
     selfFallbacks: raw.selfFallbacks ?? null,
+    threadAgent: raw.threadAgent ?? null,
+    threadFallbacks: raw.threadFallbacks ?? null,
     agentStep: raw.agentStep ?? null,
+    agentCommands: raw.agentCommands ?? [],
     resting: raw.resting ?? [],
+    devServers: (raw.devServers ?? []).map(normalizeDevServer),
     pinned: raw.pinned ?? false,
     lead: raw.lead ?? false,
     position: raw.position ?? 0,
     // A cleared section (null, or an empty name) reads as none.
     section: raw.section || undefined,
     hidden: raw.hidden ?? false,
+    plain: raw.plain === true,
     notify: raw.notify ?? null,
     connectors: raw.connectors ?? [],
     skills: raw.skills ?? [],
@@ -127,6 +189,8 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     sharedMemory: raw.sharedMemory ?? raw.managedWorkspace ?? false,
     harnessMemory: raw.harnessMemory ?? null,
     harnessMemoryShared: raw.harnessMemoryShared ?? false,
+    compaction: raw.compaction ?? null,
+    compactionTokens: raw.compactionTokens ?? null,
     memoryRev: raw.memoryRev ?? 0,
     autoName: raw.autoName ?? false,
     createdAt,
@@ -135,7 +199,20 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     activity: raw.activity ?? '',
     startedAt: raw.startedAt ?? null,
     workingChat: raw.workingChat ?? null,
+    work: normalizeWork(raw.work),
+    maxThreads: normalizeMaxThreads(raw.maxThreads),
+    threadWorktrees: raw.threadWorktrees ?? null,
+    slowNearLimit: raw.slowNearLimit ?? null,
+    gitRepo: raw.gitRepo ?? false,
+    projects: raw.projects ?? [],
+    projectGitRepos: raw.projectGitRepos ?? [],
+    worktreeMode: raw.worktreeMode ?? null,
+    sharedFolders: raw.sharedFolders ?? null,
+    gitInstalled: raw.gitInstalled ?? true,
+    outside: normalizeOutside(raw.outside),
     unread: raw.unread ?? 0,
+    waiting: raw.waiting ?? 0,
+    dot: chatDot(raw),
     lastMessage: raw.lastMessage ?? null,
     lastAt: raw.lastAt ?? createdAt,
   }
@@ -146,17 +223,30 @@ export interface Fallback {
   backend: string
   /** A custom command, only from the bot itself (the apps don't offer one). */
   command?: string
+  /** The login profile the step runs on; absent for the login the computer already has. */
+  loginProfile?: string | null
   model: string | null
   modelOptions: Record<string, string>
 }
 
-/** Why an agent can't answer: usageLimit · outOfCredits · rateLimited · overloaded · signedOut · notStarting · modelMissing */
+/** Why an agent can't answer: usageLimit · outOfCredits · rateLimited · overloaded · signedOut · notStarting · modelMissing · modeMissing */
 export type FallbackReason = string
 
 /** The fallback a bot runs on: which step, its agent and model, since when, and why it left the one before. */
+/** One of an agent's own `/` commands (ACP `available_commands_update`). */
+export interface AgentCommand {
+  /** What follows the `/`. */
+  name: string
+  description: string
+  /** What to type after the name, for a command that takes input. */
+  hint?: string
+}
+
 export interface AgentStep {
   step: number
   agent: string
+  /** The login profile the step runs on; absent for the computer's own login. */
+  loginProfile?: string | null
   model: string | null
   since: number
   reason: FallbackReason | null
@@ -165,6 +255,8 @@ export interface AgentStep {
 /** An agent that can't answer until `until`. */
 export interface Resting {
   agent: string
+  /** The login profile that rests; absent for the computer's own login. */
+  loginProfile?: string | null
   until: number
   reason: FallbackReason
 }
@@ -174,8 +266,25 @@ export const isWorking = (b: Bot) => b.status === 'working' || b.status === 'nee
 export const needsInput = (b: Bot) => b.status === 'needsInput'
 /** Working right now in this chat (its own, or a group it's in). */
 export const isWorkingIn = (b: Bot, chat: string) => isWorking(b) && (b.workingChat ?? b.id) === chat
-export const folderName = (b: Bot) =>
-  b.managedWorkspace ? 'Personal workspace' : (b.cwd.split('/').filter(Boolean).pop() ?? b.cwd)
+/** Where the bot works, as a list shows it: its default project's name, else its own folder, or (an older host) its
+ * project folder's name. */
+export const folderName = (b: Bot, tr: (text: string) => string) => {
+  const folder = b.projects[0] ?? (b.managedWorkspace ? null : b.cwd)
+  return folder === null ? tr('Own folder') : (folder.split(/[\\/]/).filter(Boolean).pop() ?? folder)
+}
+
+/** When a bot's threads get a git worktree of their own, in a project that is a git repository. */
+export type WorktreeMode = 'off' | 'sideBySide' | 'always'
+
+/** A subagent, as its launching call reports it: the totals once it finished in the foreground. */
+export interface Subagent {
+  kind?: string
+  model?: string
+  background?: boolean
+  tokens?: number
+  toolUses?: number
+  durationMs?: number
+}
 
 export interface FileDiff {
   path: string
@@ -221,8 +330,10 @@ export interface ReplyQuote {
   id: string
   /** `user`, or the bot that wrote it. */
   author: string
-  /** Its text (or file names), at most 500 characters. */
+  /** Its text (or file names), at most 500 characters; the part the user selected in it when `part` is set. */
   text: string
+  /** The reply answers the part of the message the user selected, not all of it. */
+  part?: boolean
   /** The artifact, when it quotes an artifact card: the message is about that artifact. */
   artifact?: string
 }
@@ -233,13 +344,29 @@ export interface Attachment {
   size: number
 }
 
-export interface SharedFile extends Attachment { sha256: string }
+export interface SharedFile extends Attachment {
+  sha256: string
+  /** A sound the chat plays in place, as the host stamps it; missing (an older host) means a plain file card. */
+  playsInChat?: boolean
+}
 
 export const isImageName = (name: string) =>
   ['png', 'jpg', 'jpeg', 'heic', 'gif', 'webp', 'tiff', 'bmp'].includes(name.split('.').pop()?.toLowerCase() ?? '')
 
-/** A shared image small enough to show in the chat (the whole file is fetched for it). */
-export const showsAsImage = (file: SharedFile) => isImageName(file.name) && file.size <= 20 * 1024 * 1024
+export const isAudioName = (name: string) => ['mp3', 'm4a', 'wav', 'aac'].includes(name.split('.').pop()?.toLowerCase() ?? '')
+
+/** The largest shared image a chat fetches whole to show. */
+const INLINE_BYTES = 20 * 1024 * 1024
+
+/** A shared image small enough to show in the chat. */
+export const showsAsImage = (file: SharedFile) => isImageName(file.name) && file.size <= INLINE_BYTES
+
+
+/** The voice note playing at the top of a message's bubble; none when its files show as their own cards. */
+export const voiceNoteOf = (data: EntryData) => {
+  const file = data.voiceNote ? data.files?.[0] : undefined
+  return file?.playsInChat ? file : undefined
+}
 
 export interface ConnectionRequest {
   [key: string]: unknown
@@ -253,6 +380,17 @@ export interface BotMessage {
   detail?: string
   /** The peer's name when it is on another of the user's computers (its id is `name@computer`). */
   peerName?: string
+}
+
+/** When Codync summarizes a bot's chat ahead of time: a preset, or at a size in tokens. */
+export type CompactionThreshold = 'early' | 'nearLimit' | 'off' | number
+
+/** The sizes a chat's window allows: `min`..`max` by `step` tokens, and the few a menu lists. */
+export interface CompactionSizes {
+  min: number
+  max: number
+  step: number
+  presets: number[]
 }
 
 /** "Earlier context was summarized": the harness's summary, when it gave one. */
@@ -280,7 +418,19 @@ export interface AgentSwitch {
   resetsAt: number | null
   /** What the new agent was told, unfolded under the line. */
   carried: string | null
+  /** The user made the switch (another agent or login profile): the next message carries the conversation. */
+  manual?: boolean
+  /** Where a switch the user made is: its next message hasn't gone yet, it carried the conversation, or nothing. */
+  state?: 'pending' | 'handedOff' | 'switched'
+  /** Switched to another login of the same agent, which reopened the session it was in: nothing was carried. */
+  resumed?: boolean
+  /** What the chat calls each side: the agent, with its login profile ("Claude Code (Work)"). */
+  fromName?: string
+  toName?: string
 }
+
+/** A choice card's (`request_decision`) lifecycle, as the host writes it in `status`. */
+export type DecisionStatus = 'pending' | 'answered' | 'expired'
 
 export interface EntryData {
   /** Structured conversation data added to the existing team-tool notice. */
@@ -292,6 +442,8 @@ export interface EntryData {
   agentSwitch?: AgentSwitch
   /** notice (error): the bot has no fallbacks and its agent ran out; offers to add one. */
   addFallback?: boolean
+  /** notice: a bot chain stopped at its handoff limit; Continue (`continueChain`) lets it go on, once. */
+  continueChain?: boolean
   heading?: string
   delegationId?: string
   sourceBotId?: string
@@ -313,14 +465,30 @@ export interface EntryData {
   clientNonce?: string
   title?: string
   toolKind?: string
+  /** tool and permission: the agent's id for the call, so an approval finds the tool entry with what it returned. */
+  toolCallId?: string
   /** tool: whether it's the bot's own bookkeeping (composing its message, keeping its memory), left out of the
    * working steps; a host older than 2.25.0 leaves it out, and the steps then leave out the call too. */
   bookkeeping?: boolean
+  /** tool: the call that launched the subagent making this one (Claude Code only). */
+  parent?: string
+  /** tool: what a subagent's launch says about it (Claude Code only). */
+  subagent?: Subagent
   output?: string
   diffs?: FileDiff[]
   locations?: { path: string; line?: number }[]
   options?: PermissionOption[]
   selected?: string
+  /** An additive notice card; older clients still display its text. Its `status` is a `DecisionStatus`. */
+  decision?: boolean
+  /** What the bot asks the user to choose (`request_decision`). */
+  question?: string
+  /** decision: the choices, in the order the bot offered them. */
+  choices?: string[]
+  /** decision: which choice the bot suggests (`choices`' index). */
+  recommended?: number | null
+  /** decision: `false` when only an option answers it (an agent's own question); missing: own words answer it too. */
+  ownWords?: boolean
   command?: string
   detail?: string
   cwd?: string
@@ -335,14 +503,21 @@ export interface EntryData {
   botReactions?: BotReaction[]
   attachments?: Attachment[]
   files?: SharedFile[]
+  /** agent: `files` holds the voice note of this message, which plays at the top of its bubble. */
+  voiceNote?: boolean
   /** agent: an artifact the bot published (or updated) in this turn. */
   artifact?: ArtifactCard
   callSeconds?: number
   /** The voice call it was said in (user), answered during (agent), or that it ends (notice): the chat shows those
    * messages only in the call's conversation. */
   call?: string
-  /** user: `voice` when a call's voice wrote it for the user (`send_to_bot`). */
+  /** user: `voice` when a call's voice wrote it for the user (`send_to_bot`), `host` when the host did (what a
+   * thread was told). */
   from?: string
+  /** The thread this chat entry comes from (its approval card): its id, and the title of the task it works on. */
+  thread?: { id: string; title: string }
+  /** The task of the bot's box that thread works on: its id. */
+  task?: string | null
   /** notice: what was said on a realtime call, oldest first. */
   transcript?: CallLine[]
 }
@@ -397,11 +572,12 @@ export function isReplyable(e: Entry): boolean {
   return !e.id.startsWith('local-') && (e.kind === 'user' || (e.kind === 'agent' && e.data.final === true))
 }
 
-/** The quote a sending reply shows until the computer's own replaces it. */
-export function quoteOf(e: Entry): ReplyQuote {
+/** The quote a sending reply shows until the computer's own replaces it; of `part`, the text selected in the message, when there is one. */
+export function quoteOf(e: Entry, part = ''): ReplyQuote {
   const names = [...(e.data.attachments ?? []), ...(e.data.files ?? [])].map((f) => f.name).join(', ')
   const quote: ReplyQuote = { id: e.id, author: e.kind === 'user' ? 'user' : (e.data.author ?? e.botId), text: (e.data.text || names).slice(0, 500) }
   if (e.data.artifact) quote.artifact = e.data.artifact.id
+  else if (part.trim()) Object.assign(quote, { text: part.trim().slice(0, 4000), part: true })
   return quote
 }
 
@@ -415,16 +591,46 @@ export interface UsageWindow {
   text?: string | null
 }
 
-export interface UsageProvider {
+/** One login profile's plan windows: none while it has no reading yet. */
+export interface UsageLoginProfile {
   id: string
   name: string
   windows: UsageWindow[]
+  updatedAt: number
+  /** Since when its checks fail, which leaves `windows` from before. Absent while they work. */
+  failedAt?: number
+}
+
+export interface UsageProvider {
+  id: string
+  name: string
+  /** The default login's windows. */
+  windows: UsageWindow[]
   source: string
   updatedAt: number
+  /** Since when the default login's checks fail, which leaves `windows` from before. Absent while they work. */
+  failedAt?: number
+  /** The agent's ACP registry id, which its logo goes by. Absent from a host that doesn't name it. */
+  registry?: string
+  /** What the default login is called, when the agent has login profiles to tell it from. */
+  defaultLoginProfile?: string
+  /** The agent's signed-in account login profiles, each with its own windows. Absent when it has one login. */
+  loginProfiles?: UsageLoginProfile[]
+}
+
+/** An agent the Usage screen can show or hide. The host keeps the choice, so every app follows it. */
+export interface UsageService {
+  id: string
+  name: string
+  shown: boolean
+  /** The agent's ACP registry id, which its logo goes by. */
+  registry?: string
 }
 
 export interface Usage {
   providers: UsageProvider[]
+  /** Absent from a host older than the chooser. */
+  services?: UsageService[]
 }
 
 export interface Backend {
@@ -441,7 +647,33 @@ export interface Backend {
   canInstall?: boolean
   /** Only for an agent that runs on Node.js, on a computer without its own: Codync's copy is missing or added. */
   node?: 'missing' | 'added' | null
+  /** Its login profiles beside the default one (absent from older hosts, which hide the feature). */
+  loginProfiles?: LoginProfile[]
+  /** The login the computer already has, beside `loginProfiles`: the name the user gave it and who it signs in, when known. */
+  defaultLoginProfile?: { name: string | null; label?: string | null; email?: string | null }
+  /** How an account profile of it signs in: its CLI in a terminal, or the agent itself in a browser on the computer. Null: it keeps one sign-in of its own, so it only takes API key profiles. */
+  loginProfileSignIn?: 'terminal' | 'browser' | null
+  /** The variable names its API key usually goes in, which the key form starts with. */
+  loginKeys?: string[]
 }
+
+/** One more login to an agent, beside the one the computer already has: the agent's own sign-in in a folder of the profile's (`account`), or named environment variables (`apiKey`). */
+export interface LoginProfile {
+  id: string
+  kind: 'account' | 'apiKey'
+  /** The user's name for it, else who it signs in once it has. */
+  name: string | null
+  /** The name the user gave it. */
+  label?: string | null
+  email?: string | null
+  signedIn: boolean
+  /** An API key profile's variable names; their values never leave the host. */
+  vars?: string[]
+}
+
+/** The login profiles a bot on `backend` can pick. One that isn't signed in can't run a bot; `picked`, the bot's own, stays listed so its row shows it. */
+export const loginProfileChoices = (backend: Backend, picked: string | null): LoginProfile[] =>
+  (backend.loginProfiles ?? []).filter((p) => p.signedIn || p.id === picked)
 
 export interface ScreenDisplay {
   id: number
@@ -490,6 +722,8 @@ export interface Hello {
   hostId: string
   name: string
   version: string
+  /** The host's store schema, which the mirror's rows were synced under (absent from older hosts). */
+  schema?: number
   os: string
   device?: string
   home?: string
@@ -508,6 +742,43 @@ export interface Hello {
   cloud?: string | null
   /** Product analytics on this computer: on unless its owner turned it off. */
   analytics?: boolean
+  /** A bot with a new message moves to the top of the roster (`setAutoOrder`). Absent from older hosts. */
+  autoOrder?: boolean
+  /** Days after a thread last ended that the computer deletes it, 0 never (`setThreadKeepDays`); it lists older threads
+   * (`olderThreads`). Absent from older hosts. */
+  threadKeepDays?: number
+  /** The user can start a thread with a bot themselves (`startThread`). Absent from older hosts. */
+  startThread?: boolean
+  /** A thread may start without a bot, on an agent the user names (`startThread` without `botId`). */
+  threadsWithoutBot?: boolean
+  /** A thread may be started to build one workflow (`startThread` with `setup.workflow`). */
+  workflowThreads?: boolean
+  /** A thread may be started on a login of its agent (`startThread` with `setup.loginProfile`). */
+  threadLogins?: boolean
+  /** A thread may start with files (`startThread` with `attachments`; `upload` without `botId` for one without a bot). */
+  threadFiles?: boolean
+  /** A routine may name the folder its runs work in (`saveRoutine` with `folder`). Absent from older hosts. */
+  routineFolder?: boolean
+  /** `resetCredentials` can be used on this computer (absent from older hosts, false on a Codync Cloud computer). */
+  credentialsReset?: boolean
+  /** The host can store workflows. Missing means it cannot. */
+  workflows?: boolean
+  /** Bots have `projects` and `worktreeMode`, and `cwd` is always the bot's own folder. */
+  projects?: boolean
+  /** A new thread may name its place in a git project (`startThread` with `setup.place`). */
+  threadPlace?: boolean
+  /** Bots have `sharedFolders`, linked into each new worktree of their projects. */
+  worktreeFill?: boolean
+  /** A thread without a bot sent no `cwd` gets a folder of its own (an older host: the home folder). */
+  threadFolders?: boolean
+  /** A bot's `maxThreads` may be null: no limit on its threads at once. */
+  unlimitedThreads?: boolean
+  /** Work rows name their thread's `model` (and `loginProfile`), which `setThreadModel` switches. */
+  threadModel?: boolean
+  /** `setThreadModel` also switches the thread's agent and login (`backend`, `loginProfile`). */
+  threadAgent?: boolean
+  /** A thread can be renamed (`renameWork`). */
+  renameThreads?: boolean
 }
 
 export interface PairingInfo {
@@ -551,10 +822,16 @@ export interface PairingRequest {
   requestId: string
   deviceName: string
   platform?: string | null
-  /** The phone's account, which the computer joins. */
+  /** The phone's account, which the computer can join. */
   email?: string | null
   /** The 6 digits the phone shows too. */
   code: string
+  /** The phone is signed in and the Codync cloud is on, so the computer can join its account. */
+  canJoin?: boolean | null
+  /** The computer can stay out of an account: the phone then connects only over Wi-Fi or Tailscale. */
+  phoneOnly?: boolean | null
+  /** The phones that lose access if the computer joins. */
+  removes?: string[] | null
   expiresAt?: number | null
 }
 
@@ -632,6 +909,8 @@ export interface BotDraft {
   avatarShape: string
   backend: string
   command?: string | null
+  /** Null for the login the computer already has: sent as is, so the host clears it. */
+  loginProfile?: string | null
   cwd: string
   permission: string
   /** Null for the agent's default: sent as is, so the host clears it. */
@@ -641,6 +920,9 @@ export interface BotDraft {
   fastMode?: boolean
   fallbacks?: Fallback[]
   selfFallbacks?: boolean
+  /** Left out for a host before Advisor mode; null turns it off. */
+  threadAgent?: Fallback | null
+  threadFallbacks?: Fallback[]
   pinned?: boolean
   /** A name puts the bot in that roster section, null takes it out; left out, the host keeps it. */
   section?: string | null
@@ -654,6 +936,20 @@ export interface BotDraft {
   reachableByAssistants?: boolean
   sharedMemory?: boolean
   harnessMemory?: boolean
+  /** Left out where the bot has none: the host keeps what it has. */
+  compaction?: CompactionThreshold
+  /** The most threads at once, 1 to 6 or null for no limit; left out for a host before the box. */
+  maxThreads?: number | null
+  /** Left out for a host before worktrees, and for one with `worktreeMode`. */
+  threadWorktrees?: boolean
+  /** Left out for a host before the setting. */
+  slowNearLimit?: boolean
+  /** The whole list, the default first; left out for a host before projects. */
+  projects?: string[]
+  /** Left out for a host before projects. */
+  worktreeMode?: WorktreeMode
+  /** The whole map, per project; left out for a host before shared folders. */
+  sharedFolders?: Record<string, string[]>
 }
 
 export function draftOf(bot: Bot): BotDraft {
@@ -665,6 +961,7 @@ export function draftOf(bot: Bot): BotDraft {
     avatarShape: bot.avatarShape,
     backend: bot.backend,
     command: bot.command ?? null,
+    loginProfile: bot.loginProfile ?? null,
     cwd: bot.managedWorkspace ? '' : bot.cwd,
     permission: bot.permission,
     mode: bot.mode,
@@ -673,6 +970,7 @@ export function draftOf(bot: Bot): BotDraft {
     fastMode: bot.fastMode,
     fallbacks: bot.fallbacks,
     selfFallbacks: bot.selfFallbacks ?? undefined,
+    ...(bot.threadFallbacks === null ? {} : { threadAgent: bot.threadAgent, threadFallbacks: bot.threadFallbacks }),
     pinned: bot.pinned,
     hidden: bot.hidden,
     notify: bot.notify ?? null,
@@ -682,6 +980,13 @@ export function draftOf(bot: Bot): BotDraft {
     manageTeam: bot.manageTeam ?? undefined,
     offeredToNetwork: bot.offeredToNetwork ?? undefined,
     reachableByAssistants: bot.reachableByAssistants ?? undefined,
+    compaction: bot.compaction ?? undefined,
+    maxThreads: wireMaxThreads(bot.maxThreads),
+    slowNearLimit: bot.slowNearLimit ?? undefined,
+    ...(bot.worktreeMode === null
+      ? { threadWorktrees: bot.threadWorktrees ?? undefined }
+      : { projects: bot.projects, worktreeMode: bot.worktreeMode }),
+    ...(bot.sharedFolders === null ? {} : { sharedFolders: bot.sharedFolders }),
   }
 }
 

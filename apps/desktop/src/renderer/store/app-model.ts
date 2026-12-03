@@ -8,6 +8,7 @@ import { account } from './account'
 import { analytics } from './analytics'
 import { BotStore } from './bot-store'
 import { CloudModel } from './cloud'
+import { CloudComputerModel } from './cloud-computer'
 import { DeviceComputerOrder } from './computer-order'
 import { ComputerAccess } from './computer-access'
 
@@ -59,6 +60,10 @@ export class AppModel extends Observable {
   /** Codync Screen waits for the user to allow it in System Settings → Login Items. */
   screenNeedsApproval = false
   screenError: string | null = null
+  /** The computer whose screen is open in the viewer (another computer: this one's screen is right here). */
+  screenComputer: string | null = null
+  /** The bot the viewer was opened to watch: it starts by looking rather than taking over. */
+  screenWatching: string | null = null
   private screenSynced = false
   /** Whether the account was signed in when last seen; null until its state first arrives. */
   private signedIn: boolean | null = null
@@ -71,12 +76,15 @@ export class AppModel extends Observable {
   readonly computerAccess: ComputerAccess
   readonly computerOrder: DeviceComputerOrder
   readonly cloud: CloudModel
+  /** The account's Codync Cloud computer (Settings → Computers & devices). */
+  readonly cloudComputer: CloudComputerModel
 
   constructor(private mirrors = true) {
     super()
     this.computerAccess = new ComputerAccess(this)
     this.computerOrder = new DeviceComputerOrder()
     this.cloud = new CloudModel(this)
+    this.cloudComputer = new CloudComputerModel(this)
     account.subscribe(() => this.noteAccount())
   }
 
@@ -114,6 +122,17 @@ export class AppModel extends Observable {
     this.changed()
   }
 
+  openScreen(computerId: string | null, watching: string | null = null) {
+    this.screenComputer = computerId
+    this.screenWatching = computerId ? watching : null
+    this.changed()
+  }
+
+  /** Whether another computer's screen can be opened in the viewer now. */
+  canOpenScreen(store: BotStore) {
+    return store !== this.local && !!store.screen && store.shownConnection.kind === 'online' && !store.mismatch
+  }
+
   /** The computer's own host store. */
   get local(): BotStore | null {
     return this.host.local ? (this.stores.get(this.host.local.computerId) ?? null) : null
@@ -128,6 +147,7 @@ export class AppModel extends Observable {
       this.changed()
     }
     store.onRosterChanged = () => this.changed()
+    store.onAlert = ({ botId, ...alert }) => window.codync.notifications.show({ ref: refKey({ computerId: computer.id, botId }), ...alert })
     // Kit views select a new bot on their own store; that becomes the window's selection.
     this.storeSubscriptions.set(computer.id, store.subscribe(() => {
       if (store.selection) {
@@ -182,6 +202,11 @@ export class AppModel extends Observable {
   /** Every computer's bots hidden from the roster, computer by computer, by name. */
   get hiddenBots(): RosterItem[] {
     return this.botsOnEveryComputer((store) => store.hiddenBots)
+  }
+
+  /** Every computer's box of threads without a bot, where one started. */
+  get plainBoxes(): RosterItem[] {
+    return this.botsOnEveryComputer((store) => (store.plainBox ? [store.plainBox] : []))
   }
 
   private botsOnEveryComputer(bots: (store: BotStore) => Bot[]): RosterItem[] {
@@ -242,10 +267,10 @@ export class AppModel extends Observable {
       .filter((ask) => !this.answeredPairings.has(ask.id))
   }
 
-  decidePairing(ask: PairingAsk, approve: boolean) {
+  decidePairing(ask: PairingAsk, approve: boolean, join?: boolean) {
     this.answeredPairings.add(ask.id)
     this.changed()
-    const answer = ask.store.ready().then((client) => client.call('decidePairing', { requestId: ask.request.requestId, approve }, 30_000))
+    const answer = ask.store.ready().then((client) => client.call('decidePairing', { requestId: ask.request.requestId, approve, join }, 30_000))
     // The host may not have the answer: the question comes back.
     return undoOnFailure(answer, () => {
       this.answeredPairings.delete(ask.id)
@@ -263,7 +288,10 @@ export class AppModel extends Observable {
 
   get errorMessage(): string | null {
     if (this.lastError) return this.lastError
-    for (const store of this.stores.values()) if (store.lastError) return store.lastError
+    for (const store of this.stores.values()) {
+      if (store.quietError) continue
+      if (store.lastError) return store.lastError
+    }
     return null
   }
 

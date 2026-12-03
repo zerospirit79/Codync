@@ -1,11 +1,15 @@
 //! Local routine lifecycle tests with real host processes and persistent fake ACP
 //! sessions. No paid provider is involved.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "each test binary uses only part of common")]
 mod common;
 
+#[path = "routines_e2e/follow_ups.rs"]
+mod follow_ups;
+#[path = "routines_e2e/quiet.rs"]
+mod quiet;
 #[path = "routines_e2e/timeout.rs"]
 mod timeout;
 
@@ -67,14 +71,19 @@ impl Host {
         self.bot_fixture(name, "routine_agent.py").await
     }
 
+    /// A bot that takes its routine runs as turns in its chat, not as tasks in its box: one that manages the team.
+    async fn chat_run_bot(&self, name: &str) -> String {
+        let bot = self.stable_bot(name).await;
+        self.call("updateBot", json!({"id": bot, "manageTeam": true})).await;
+        bot
+    }
+
     async fn bot_fixture(&self, name: &str, fixture: &str) -> String {
-        let cwd = self.home.join(name);
-        std::fs::create_dir_all(&cwd).unwrap();
         let agent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
         self.call(
             "createBot",
             json!({
-                "name": name, "backend": "custom", "cwd": cwd, "permission": "ask", "notify": false,
+                "name": name, "backend": "custom", "permission": "ask", "notify": false,
                 "command": common::python_agent(&agent),
             }),
         )
@@ -114,7 +123,7 @@ impl Host {
     }
 
     fn agent_events(&self, name: &str) -> Vec<Value> {
-        std::fs::read_to_string(self.home.join(name).join("events.jsonl"))
+        std::fs::read_to_string(common::folder(&self.home, name).join("events.jsonl"))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -141,6 +150,16 @@ impl Host {
     async fn send(&self, bot: &str, text: &str) {
         self.call("send", json!({"botId":bot,"text":text,"clientNonce":uuid::Uuid::new_v4().to_string()})).await;
     }
+}
+
+/// A bot's chat history.
+async fn entries(host: &Host, bot: &str) -> Vec<Value> {
+    host.call("history", json!({"botId":bot})).await["entries"].as_array().unwrap().clone()
+}
+
+/// How many replies were posted in it.
+fn finals(entries: &[Value]) -> usize {
+    entries.iter().filter(|e| e["kind"] == "agent" && e["data"]["final"] == true).count()
 }
 
 #[tokio::test]
@@ -191,8 +210,10 @@ async fn routines_execute_pause_deduplicate_and_reject_wrong_webhook_keys() {
     })
     .await
     .unwrap();
-    let servers: Value =
-        serde_json::from_str(&std::fs::read_to_string(host.home.join("routine-bot/servers.json")).unwrap()).unwrap();
+    let servers: Value = serde_json::from_str(
+        &std::fs::read_to_string(common::folder(&host.home, "routine-bot").join("servers.json")).unwrap(),
+    )
+    .unwrap();
     assert!(servers.as_array().unwrap().iter().any(|s| s["name"] == "routines" || s["name"] == "codync-routines"));
     host.call("setRoutineEnabled", json!({"botId":bot,"id":id,"enabled":false})).await;
     assert!(
@@ -259,7 +280,7 @@ async fn crash_resumes_the_same_session_and_publishes_one_result() {
     host.restart().await;
     let resumed = host.wait_event("resume", "resumed", "BLOCK[resume]").await;
     assert_eq!(started["session"], resumed["session"]);
-    std::fs::write(host.home.join("resume/release-resume"), "").unwrap();
+    std::fs::write(common::folder(&host.home, "resume").join("release-resume"), "").unwrap();
     host.wait_status(&bot, &id, "succeeded").await;
     // The run's reply is its result, in the chat once.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -301,7 +322,7 @@ async fn a_message_sent_during_a_run_gets_a_turn_of_its_own() {
     // Nothing of the run is in the chat yet but its notice.
     host.wait_event("turns", "started", "BLOCK[run]").await;
     host.send(&bot, "MEANWHILE").await;
-    std::fs::write(host.home.join("turns/release-run"), "").unwrap();
+    std::fs::write(common::folder(&host.home, "turns").join("release-run"), "").unwrap();
     let entries = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let history = host.call("history", json!({"botId":bot})).await;
@@ -336,16 +357,16 @@ async fn an_agent_started_for_a_run_stops_when_the_run_ends() {
     host.wait_event("only-runs", "finished", "LATER").await;
     let events = host.agent_events("only-runs");
     let count = |event: &str| events.iter().filter(|e| e["event"] == event).count();
-    // The message started the agent again: the run's agent stopped with the run. On Windows this fixture has no MCP
-    // server of Codync's, so its job can't be told from a dev server (see `background_work`): the agent counts as
-    // busy, and the run's session closes instead.
-    assert_eq!((count("initialize"), count("closed")), if cfg!(windows) { (1, 1) } else { (2, 0) });
+    // The run's agent was its thread's, started for the run; the message started the chat's own. On Windows this
+    // fixture has no MCP server of Codync's, so its job can't be told from a dev server (see `background_work`): the
+    // thread's agent counts as busy, and the run's session closes before it stops.
+    assert_eq!((count("initialize"), count("closed")), if cfg!(windows) { (2, 1) } else { (2, 0) });
 }
 
 #[tokio::test]
 async fn a_finished_run_closes_its_session_and_the_main_one_stays() {
     let host = Host::start().await;
-    let bot = host.stable_bot("spent").await;
+    let bot = host.chat_run_bot("spent").await;
     host.send(&bot, "MAIN_CHAT").await;
     let main = host.wait_event("spent", "finished", "MAIN_CHAT").await;
     let id = host.save(&bot, "one-off", "ONE_OFF", json!([{"type":"webhook"}]), 30).await;
@@ -383,7 +404,7 @@ async fn busy_bot_keeps_work_pending_and_honors_pause_delete_and_edit_across_res
     .await;
     host.restart().await;
     host.wait_event("queue", "resumed", "BLOCK[user]").await;
-    std::fs::write(host.home.join("queue/release-user"), "").unwrap();
+    std::fs::write(common::folder(&host.home, "queue").join("release-user"), "").unwrap();
     host.wait_status(&bot, &kept, "succeeded").await;
     host.wait_event("queue", "finished", "NEW_INSTRUCTION").await;
     assert!(!host.agent_events("queue").iter().any(|e| {
@@ -399,7 +420,7 @@ async fn unavailable_resume_never_replays_work_in_a_fresh_session() {
     let id = host.save(&bot, "unloadable", "BLOCK[original]", json!([{"type":"webhook"}]), 30).await;
     host.call("runRoutine", json!({"botId":bot,"id":id})).await;
     host.wait_event("no-resume", "started", "BLOCK[original]").await;
-    std::fs::write(host.home.join("no-resume/no-load"), "").unwrap();
+    std::fs::write(common::folder(&host.home, "no-resume").join("no-load"), "").unwrap();
     host.restart().await;
     host.wait_status(&bot, &id, "interrupted").await;
     let next = host.save(&bot, "next", "AFTER_INTERRUPTION", json!([{"type":"webhook"}]), 30).await;

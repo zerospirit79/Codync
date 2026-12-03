@@ -27,6 +27,9 @@ final class NotificationService: UNNotificationServiceExtension {
         content.title = alert.title
         content.subtitle = alert.subtitle ?? ""
         content.body = alert.body
+        if let count = alert.waiting, let badge = IconBadge.alerted(count, from: computerId, in: store) {
+            content.badge = IconBadge.shown(badge) as NSNumber
+        }
         contentHandler(Self.fromBot(content, alert: alert, botId: info["botId"] as? String, computerId: computerId, store: store))
     }
 

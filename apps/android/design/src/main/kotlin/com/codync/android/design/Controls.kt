@@ -25,11 +25,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -50,18 +50,31 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import android.content.Context
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.platform.LocalDensity
@@ -144,11 +157,24 @@ import com.kyant.shapes.RoundedRectangle
     Row(modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
         .graphicsLayer { alpha = if (enabled) 1f else 0.4f },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        label()
-        Spacer(Modifier.weight(1f))
+        // Its own row, so that a label's weight has all the room left of the track.
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp), content = label)
         Box(Modifier.size(34.dp, 20.dp).clip(Capsule()).background(track).padding(2.dp)) {
             Box(Modifier.offset(x = knob).size(16.dp).clip(Capsule()).background(knobInk))
         }
+    }
+}
+
+/**
+ * A whole number with − and + beside it, kept within [range]: the replacement for `Stepper`.
+ * @param label what a step shows instead of its number (Unlimited past six threads).
+ */
+@Composable fun Stepper(value: Int, range: IntRange, change: (Int) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true,
+    label: @Composable (Int) -> String = { "$it" }) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        IconButton("Decrease", "minus", enabled = enabled && value > range.first) { change(value - 1) }
+        Text(label(value), Modifier.widthIn(min = 24.dp), style = Type.body.monospacedDigit, color = Palette.text, textAlign = TextAlign.Center)
+        IconButton("Increase", "plus", enabled = enabled && value < range.last) { change(value + 1) }
     }
 }
 
@@ -177,6 +203,22 @@ import com.kyant.shapes.RoundedRectangle
                     Text(tr(label), style = Type.subheadline.medium, color = if (on) Palette.text else Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Picks one of a few short values shown all at once, as chips that wrap onto more lines when the width runs out (a
+ * routine's Repeat and weekday): the chosen one on a filled capsule. iOS `ChipChoice`, the desktop's `ChipChoice`.
+ */
+@Composable fun <T> ChipChoice(selection: T, options: List<Pair<T, String>>, select: (T) -> Unit, modifier: Modifier = Modifier) {
+    FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for ((id, label) in options) {
+            val on = id == selection
+            val fill by animateColorAsState(if (on) Palette.bubbleUser else Color.Transparent, Motion.morph(), label = "Chip")
+            Text(tr(label), Modifier.clip(Capsule()).background(fill).selectable(on, role = Role.RadioButton) { select(id) }
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+                style = if (on) Type.subheadline.medium else Type.subheadline, color = if (on) Palette.text else Palette.secondary, maxLines = 1)
         }
     }
 }
@@ -212,14 +254,18 @@ import com.kyant.shapes.RoundedRectangle
 
 /** Shows the current choice in a pill with a chevron and opens the menu: `ChoicePicker`. */
 @Composable fun <T> ChoicePicker(selection: T, options: List<Pair<T, String>>, select: (T) -> Unit, modifier: Modifier = Modifier,
-    fill: Color = Color.Transparent, label: String? = null, enabled: Boolean = true) {
+    fill: Color = Color.Transparent, label: String? = null, enabled: Boolean = true, wide: Boolean = false) {
     val rows = options.map { (id, text) -> id to tr(text) }
     val current = rows.firstOrNull { it.first == selection }?.second ?: tr("Choose")
     DropdownMenu({ rows.map { (id, text) -> MenuItem(text, selected = id == selection) { select(id) } } }, modifier,
         enabled = enabled, label = label?.let { "${tr(it)}: $current" }) {
-        Row(Modifier.then(if (fill == Color.Transparent) Modifier.outline() else Modifier).pill(fill),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(current, Modifier.weight(1f, fill = false), style = Type.body, color = Palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val row = if (wide) {
+            Modifier.fillMaxWidth().clip(RoundedRectangle(16.dp)).background(Palette.surface).padding(horizontal = 16.dp, vertical = 16.dp)
+        } else {
+            Modifier.then(if (fill == Color.Transparent) Modifier.outline() else Modifier).pill(fill)
+        }
+        Row(row, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(current, Modifier.weight(1f, fill = wide), style = Type.body, color = Palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Symbol("chevron.down", size = 13.dp, tint = Palette.secondary)
         }
     }
@@ -236,8 +282,11 @@ import com.kyant.shapes.RoundedRectangle
 
 /** The rows of a `CardSection`, split by inset hairlines. */
 class CardRows internal constructor() {
-    internal val rows = mutableListOf<@Composable () -> Unit>()
-    fun row(content: @Composable () -> Unit) { rows += content }
+    internal class Entry(val onClick: (() -> Unit)?, val content: @Composable () -> Unit)
+    internal val rows = mutableListOf<Entry>()
+
+    /** `onClick` covers the whole row, including the card's padding. The chevron is only a hint. */
+    fun row(onClick: (() -> Unit)? = null, content: @Composable () -> Unit) { rows += Entry(onClick, content) }
 }
 
 /**
@@ -245,25 +294,46 @@ class CardRows internal constructor() {
  * rounded group whose rows are split by inset hairlines (ChatGPT's desktop settings).
  */
 @Composable fun CardSection(title: String? = null, footer: String? = null, modifier: Modifier = Modifier,
-    accessory: @Composable RowScope.() -> Unit = {}, rows: CardRows.() -> Unit) {
+    fold: String? = null, accessory: @Composable RowScope.() -> Unit = {}, rows: CardRows.() -> Unit) {
     val list = CardRows().apply(rows).rows
+    // A section that folds (`fold`, its key): its title is the toggle, kept folded on this device.
+    val context = LocalContext.current
+    val store = remember { context.applicationContext.getSharedPreferences("codync-ui", Context.MODE_PRIVATE) }
+    var foldedKeys by remember { mutableStateOf(store.getStringSet("foldedCardSections", emptySet()).orEmpty()) }
+    val folded = fold != null && fold in foldedKeys
+    val turn by animateFloatAsState(if (folded) -90f else 0f, Motion.layout(), label = "fold")
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (title != null) Row(Modifier.padding(start = 2.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionHeading(title, Modifier.weight(1f))
-            accessory()
+            if (fold != null) Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.plainButton {
+                    foldedKeys = if (folded) foldedKeys - fold else foldedKeys + fold
+                    store.edit().putStringSet("foldedCardSections", foldedKeys).apply()
+                }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionHeading(title)
+                    Symbol("chevron.down", Modifier.rotate(turn), size = 10.dp, tint = Palette.tertiary)
+                }
+            } else SectionHeading(title, Modifier.weight(1f))
+            if (!folded) accessory()
         }
+        AnimatedVisibility(!folded, enter = expandVertically(Motion.layout()) + fadeIn(Motion.fade()), exit = shrinkVertically(Motion.layout()) + fadeOut(Motion.fade())) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (list.isNotEmpty()) Column(Modifier.fillMaxWidth().cardGroup()) {
             for ((index, row) in list.withIndex()) {
-                Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp).heightIn(min = 32.dp),
+                val open = row.onClick
+                Box(Modifier.fillMaxWidth()
+                    .then(if (open != null) Modifier.plainButton { open() } else Modifier)
+                    .padding(horizontal = 16.dp, vertical = 14.dp).heightIn(min = 32.dp),
                     contentAlignment = Alignment.CenterStart) {
-                    CompositionLocalProvider(LocalTextStyle provides Type.body, LocalContentColor provides Palette.text) { row() }
+                    CompositionLocalProvider(LocalTextStyle provides Type.body, LocalContentColor provides Palette.text) { row.content() }
                 }
                 if (index < list.lastIndex) Hairline(Modifier.padding(horizontal = 16.dp))
             }
         }
         if (footer != null) Text(tr(footer), Modifier.padding(horizontal = 2.dp), style = Type.caption.copy(lineHeight = Type.caption.lineHeight * 1.12f),
             color = Palette.secondary)
+        }
+        }
     }
 }
 
@@ -280,11 +350,28 @@ val LocalCardStyle = staticCompositionLocalOf { CardStyle.Filled }
 @Composable fun Modifier.cardGroup(): Modifier =
     if (LocalCardStyle.current == CardStyle.Outlined) cardOutline() else clip(RoundedRectangle(16.dp)).background(Palette.surface)
 
-/** Grok Bot's list cards (routines): an outline on the page, no fill. */
-@Composable fun Modifier.outlinedCard(vertical: Dp = 12.dp): Modifier =
-    fillMaxWidth().cardOutline().padding(horizontal = 14.dp, vertical = vertical)
+/**
+ * Grok Bot's list cards (routines): an outline on the page, no fill. `dashed` for what is there only until it
+ * happens (a bot's follow-up).
+ */
+@Composable fun Modifier.outlinedCard(vertical: Dp = 12.dp, dashed: Boolean = false): Modifier =
+    fillMaxWidth().then(if (dashed) Modifier.dashedCardOutline() else Modifier.cardOutline())
+        .padding(horizontal = 14.dp, vertical = vertical)
 
 @Composable private fun Modifier.cardOutline(): Modifier = border(1.dp, Palette.border, RoundedRectangle(14.dp))
+
+/** `cardOutline` in dashes: `border` draws only solid lines. */
+@Composable private fun Modifier.dashedCardOutline(): Modifier {
+    val color = Palette.border
+    val shape = RoundedRectangle(14.dp)
+    return drawWithCache {
+        val stroke = Stroke(1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())))
+        // The line is centered on the outline, so the outline sits half a line inside the card's edge.
+        val inside = Size(size.width - stroke.width, size.height - stroke.width)
+        val outline = shape.createOutline(inside, layoutDirection, this)
+        onDrawBehind { translate(stroke.width / 2, stroke.width / 2) { drawOutline(outline, color, style = stroke) } }
+    }
+}
 
 /** A 1-pixel separator line in the border color. */
 @Composable fun Hairline(modifier: Modifier = Modifier) {
@@ -318,13 +405,18 @@ val LocalCardStyle = staticCompositionLocalOf { CardStyle.Filled }
 @Composable fun ValueRow(label: String, value: String, modifier: Modifier = Modifier, detail: String? = null) =
     ValueRow(label, modifier, detail) { Text(tr(value), style = Type.body, color = Palette.secondary) }
 
-/** A search box: the replacement for `.searchable`. */
-@Composable fun SearchField(text: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, prompt: String = "Search") {
+/** A search box: the replacement for `.searchable`. [onSearch] runs on the keyboard's search key; [autoFocus] puts the
+ *  cursor in it as it appears. */
+@Composable fun SearchField(text: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, prompt: String = "Search",
+    autoFocus: Boolean = false, onSearch: (() -> Unit)? = null) {
     val clear = tr("Clear search")
+    val focus = remember { FocusRequester() }
+    if (autoFocus) LaunchedEffect(Unit) { focus.requestFocus() }
     Row(modifier.fillMaxWidth().clip(Capsule()).background(Palette.bubbleAgent).padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Symbol("magnifyingglass", size = 19.dp, tint = Palette.secondary)
-        PlainTextField(text, onChange, Modifier.weight(1f), prompt, singleLine = true, imeAction = ImeAction.Search)
+        PlainTextField(text, onChange, Modifier.weight(1f).focusRequester(focus), prompt, singleLine = true, imeAction = ImeAction.Search,
+            actions = if (onSearch != null) KeyboardActions(onSearch = { onSearch() }) else KeyboardActions.Default)
         if (text.isNotEmpty()) Box(Modifier.clickable(role = Role.Button) { onChange("") }.semantics { contentDescription = clear }) {
             Symbol("xmark.circle.fill", size = 18.dp, tint = Palette.tertiary)
         }
@@ -381,3 +473,11 @@ private fun plainDecoration(empty: Boolean, prompt: String, style: TextStyle, si
 
 /** An outlined value pill, like ChatGPT's settings dropdowns (outline or fill, never both). */
 @Composable fun Modifier.outline() = border(1.dp, Palette.border, RoundedRectangle(10.dp))
+
+/** A chip's label in a row of chips (a chat's model chip, New thread's bot and model; iOS `ChipLabel`): [content], then a small chevron. */
+@Composable fun ChipLabel(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+    Row(modifier.height(34.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        content()
+        Symbol("chevron.down", size = 9.dp, tint = Palette.tertiary)
+    }
+}

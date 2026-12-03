@@ -1,14 +1,17 @@
 //! The agent process: which commands start it, the ACP handshake, the bot's model, and how its instructions are
 //! attached to a session request.
 
-use super::{Adapter, Conn, SessionCaps};
-use crate::agent::acp::{self, Acp};
-use crate::agent::registry::{Candidate, Cmd};
+use super::{Conn, ServerWatch};
 use crate::store::BotConfig;
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use codync_agent::acp::{self, Acp, Capabilities, Incoming};
+use codync_agent::backends;
+use codync_agent::registry::{Candidate, Cmd};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 /// ACP's `systemPrompt`: the bot's instructions added to the agent's own.
 pub(crate) fn system_prompt(system: &str) -> Value {
@@ -19,7 +22,7 @@ pub(crate) fn system_prompt(system: &str) -> Value {
 /// per-session parts of Claude Code's prompt (working directory, git status) move to the first message, so a
 /// bot's chat, groups and routines share one cached system prompt.
 pub(super) fn claude_meta(cfg: &BotConfig, system: &str) -> Value {
-    json!({"systemPrompt": {"append": system, "excludeDynamicSections": true}, "claudeCode": claude_options(cfg)})
+    acp::claude::session_meta(system, &claude_options(cfg))
 }
 
 /// Claude Code's own memory and its auto-dream stay off, so Codync's is the bot's one memory, unless the user kept
@@ -29,20 +32,19 @@ pub(super) fn claude_meta(cfg: &BotConfig, system: &str) -> Value {
 fn claude_options(cfg: &BotConfig) -> Value {
     // The bot's replies, memory and team management are Codync's own tools, which follow the bot's permission inside
     // Codync: the user's Claude Code auto-mode classifier mustn't refuse them (it blocked a reply naming the user's
-    // daughter), and a team change asks on Codync's own card.
-    let mut settings = json!({"permissions": {"allow": ["mcp__chat", "mcp__memory", "mcp__manage"]}});
+    // daughter), and a team change, a workflow's save or run asks on Codync's own card.
+    let mut settings = json!({"permissions": {"allow": ["mcp__chat", "mcp__memory", "mcp__manage", "mcp__workflows"]}});
     if !crate::agent::own_memory::kept(cfg) {
-        settings["autoMemoryEnabled"] = false.into();
-        settings["autoDreamEnabled"] = false.into();
+        codync_agent::own_memory::claude_settings_off(&mut settings);
     }
-    json!({"options": {"settings": settings, "extraArgs": {"thinking-display": "summarized"}}})
+    json!({"settings": settings, "extraArgs": {"thinking-display": "summarized"}})
 }
 
 /// Ways to start the bot's agent over ACP, best first: its own command, else its backend's.
 pub(crate) fn launch_commands(cfg: &BotConfig) -> Result<Vec<Candidate>> {
     Ok(match cfg.command.as_deref().map(str::trim) {
         Some(c) if !c.is_empty() => vec![Candidate::Ready(Cmd { program: c.to_owned(), args: String::new() })],
-        _ => crate::agent::backends::launch_candidates(&cfg.backend)?,
+        _ => backends::launch_candidates(&cfg.backend)?,
     })
 }
 
@@ -57,7 +59,7 @@ pub(crate) async fn select_model(acp: &Acp, res: &Value, sid: &str, cfg: &BotCon
     };
     let mut current = res.clone();
     if selected.is_some() {
-        if let Some(config_id) = crate::agent::auth::model_config(res).and_then(|c| c["id"].as_str()) {
+        if let Some(config_id) = acp::models::model_config(res).and_then(|c| c["id"].as_str()) {
             let answer = set(config_id, model).await.map_err(|e| model_error(model, &e))?;
             if answer["configOptions"].is_array() {
                 current = answer;
@@ -74,7 +76,7 @@ pub(crate) async fn select_model(acp: &Acp, res: &Value, sid: &str, cfg: &BotCon
             current = answer;
         }
     }
-    // The older `modes` field comes only with the session (`agent::modes`).
+    // The older `modes` field comes only with the session (`codync_agent::modes`).
     if current.get("modes").is_none()
         && let Some(modes) = res.get("modes")
     {
@@ -102,13 +104,11 @@ fn model_error(model: &str, e: &anyhow::Error) -> anyhow::Error {
     acp::Failure::error(acp::FailureKind::NoModel, format!("Couldn't select model {model}: {e:#}"))
 }
 
-/// Cursor names a model variant `grok-4.7[reasoning_effort=high,fast=true]`. When the agent
-/// lists plain models instead, the bracket becomes options of the plain model.
+/// A Cursor model variant ([`cursor_variant`](acp::models::cursor_variant)): when the agent lists plain
+/// models instead, the bracket becomes options of the plain model.
 fn split_variant<'a>(res: &Value, model: &'a str) -> (&'a str, Vec<(&'a str, &'a str)>) {
-    let listed = |id: &str| crate::agent::auth::model_ids(res).iter().any(|m| m == id);
-    if let Some((name, params)) = model.strip_suffix(']').and_then(|m| m.split_once('['))
-        && let Some(params) =
-            params.split(',').filter(|p| !p.is_empty()).map(|p| p.split_once('=')).collect::<Option<Vec<_>>>()
+    let listed = |id: &str| acp::models::model_ids(res).iter().any(|m| m == id);
+    if let Some((name, params)) = acp::models::cursor_variant(model)
         && !listed(model)
         && listed(name)
     {
@@ -117,9 +117,88 @@ fn split_variant<'a>(res: &Value, model: &'a str) -> (&'a str, Vec<(&'a str, &'a
     (model, Vec::new())
 }
 
-/// Spawns an ACP agent and completes the `initialize` handshake.
-pub(crate) async fn start_agent(command: &str, cwd: &str, env: &[(String, String)], budget: Duration) -> Result<Conn> {
-    let (acp, rx) = Acp::spawn(command, cwd, env)?;
+/// Starts the first of `candidates` (best first) that `start` gets running; `start` gets each with its environment
+/// and whether another is left after it. An OpenCode older than 2 never ends a turn its model refused
+/// ([OpenCode](../../../../docs/upstream-agents/opencode.md)): it runs only when nothing after it starts, and the
+/// registry build standing in for it keeps a database of its own, since on the user's its first start would migrate
+/// their 1.x sessions one way.
+pub(crate) async fn start_first<F: Future<Output = Result<Conn>>>(
+    candidates: Vec<Candidate>,
+    env: &[(String, String)],
+    mut start: impl FnMut(Candidate, Vec<(String, String)>, bool) -> F,
+) -> Result<Conn> {
+    let mut env = env.to_vec();
+    let (mut last_err, mut superseded) = (None, None::<Conn>);
+    let count = candidates.len();
+    for (i, candidate) in candidates.into_iter().enumerate() {
+        let fallback_left = i + 1 < count;
+        match start(candidate, env.clone(), fallback_left).await {
+            Ok(conn) if conn.superseded() && fallback_left => {
+                // A login profile keeps that database with its login: the shared one would sign every one of them in
+                // as whoever signed in last (OpenCode 2 keeps its logins there).
+                let own = env.iter().any(|(name, _)| name == crate::agent::login_profiles::PROFILE_VAR);
+                let slot = env.iter().find(|(name, _)| own && name == "XDG_DATA_HOME").map(|(_, folder)| folder);
+                let dir = slot.map_or_else(crate::service::data_dir, std::path::PathBuf::from).join("opencode");
+                let dir = if slot.is_some() { dir.join("registry") } else { dir };
+                if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                    tracing::warn!(
+                        error = format!("{e:#}"),
+                        "OpenCode 1.x: no folder for the registry build's database"
+                    );
+                    return Ok(conn);
+                }
+                tracing::info!("OpenCode 1.x: starting the registry build");
+                env.push(("OPENCODE_DB".into(), dir.join("opencode.db").to_string_lossy().into_owned()));
+                superseded = Some(conn);
+            }
+            Ok(conn) => {
+                if let Some(old) = superseded {
+                    old.acp.kill().await;
+                }
+                return Ok(conn);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if let Some(conn) = superseded {
+        let error = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+        tracing::warn!(error, "OpenCode 1.x: the registry build didn't start, so the installed one runs");
+        return Ok(conn);
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("agent failed to start")))
+}
+
+/// Whether an agent is asked to report the work it runs apart from its turn ([`Event::Task`](codync_agent::events::Event::Task)).
+/// A thread's is: its task waits on that work, and the user follows it there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Background {
+    Reported,
+    Unreported,
+}
+
+/// Spawns `backend`'s ACP agent and completes the `initialize` handshake. An agent that quits during it fails
+/// with what it printed on the way out (`backends::exit_reason`).
+pub(crate) async fn start_agent(
+    backend: &str,
+    command: &str,
+    cwd: &str,
+    env: &[(String, String)],
+    budget: Duration,
+    background: Background,
+) -> Result<Conn> {
+    let turn = acp::first_session::turn(backend).await;
+    let (acp, mut rx) = match crate::agent::shim::shim() {
+        Some(shim) => Acp::spawn_shimmed(command, cwd, env, shim).await?,
+        None => Acp::spawn(command, cwd, env)?,
+    };
+    acp.until_session(turn);
+    let mut meta = serde_json::Map::from_iter([("parameterizedModelPicker".to_owned(), true.into())]);
+    // Claude's adapter reads it; every other agent passes over a `_meta` key it doesn't know.
+    if background == Background::Reported
+        && let Value::Object(asks) = acp::claude::background_tasks_meta()
+    {
+        meta.extend(asks);
+    }
     let init = tokio::time::timeout(
         budget,
         acp.request(
@@ -127,13 +206,15 @@ pub(crate) async fn start_agent(command: &str, cwd: &str, env: &[(String, String
             json!({
                 "protocolVersion": 1,
                 // `session.compaction`: tell us when the agent summarizes its context.
+                // `elicitation`: the agent's own questions come as forms the user answers on a card.
                 // `parameterizedModelPicker`: Cursor lists plain models with their options
                 // (effort, fast…) instead of one fixed variant each; model discovery asks the same.
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
                     "terminal": false,
                     "session": {"compaction": {}},
-                    "_meta": {"parameterizedModelPicker": true},
+                    "elicitation": crate::agent::elicitation::capability(),
+                    "_meta": meta,
                 },
                 "clientInfo": {"name": "codync", "title": "Codync", "version": env!("CARGO_PKG_VERSION")},
             }),
@@ -143,6 +224,7 @@ pub(crate) async fn start_agent(command: &str, cwd: &str, env: &[(String, String
     let init = match init {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
+            let e = backends::explain_exit(backend, e, &mut rx).await;
             acp.kill().await;
             return Err(e);
         }
@@ -152,49 +234,95 @@ pub(crate) async fn start_agent(command: &str, cwd: &str, env: &[(String, String
             return Err(acp::Failure::error(acp::FailureKind::Timeout, message));
         }
     };
-    let reopen = if init["agentCapabilities"]["loadSession"].as_bool().unwrap_or(false) {
-        Some("session/load")
-    } else {
-        init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object().then_some("session/resume")
-    };
-    let sessions = SessionCaps {
-        reopen,
-        close: init["agentCapabilities"]["sessionCapabilities"]["close"].is_object(),
-        system_prompt: init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object(),
-        additional_directories: init["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"].is_object(),
-        // Claude's, Codex's and omp's adapters say so in the top-level `_meta`.
-        steering: init["_meta"]["steering"]["supported"] == true,
-    };
-    Ok(Conn {
-        acp,
-        rx,
-        sessions,
-        adapter: adapter(&init),
-        loaded: HashMap::new(),
-        started: Instant::now(),
-        opening: false,
-        fast_options: HashMap::new(),
-        modes: HashMap::new(),
-        mode_set: HashSet::new(),
-        reports_compaction: false,
-        usage: HashMap::new(),
-        renamed: HashMap::new(),
-    })
+    Ok(Conn::new(acp, rx, init, command))
 }
 
-fn adapter(init: &Value) -> Adapter {
-    if init["agentCapabilities"]["_meta"]["claudeCode"].is_object() {
-        Adapter::Claude
-    } else if init["agentInfo"]["name"].as_str().is_some_and(|name| name.ends_with("codex-acp")) {
-        Adapter::Codex
-    } else {
-        Adapter::Other
+impl Conn {
+    /// The agent `acp` runs as `command`, which answered `initialize` with `init`.
+    pub(crate) fn new(acp: Arc<Acp>, rx: mpsc::UnboundedReceiver<Incoming>, init: Value, command: &str) -> Self {
+        let sessions = Capabilities::from_initialize(&init);
+        Self {
+            acp,
+            rx,
+            init,
+            command: command.to_owned(),
+            servers: if sessions.drops_servers() { ServerWatch::Unseen } else { ServerWatch::Off },
+            sessions,
+            loaded: HashMap::new(),
+            spent: false,
+            started: Instant::now(),
+            opening: false,
+            fast_options: HashMap::new(),
+            modes: HashMap::new(),
+            mode_set: HashSet::new(),
+            reports_compaction: false,
+            usage: HashMap::new(),
+            renamed: HashMap::new(),
+            on_profile: None,
+            codex_home: None,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_outdated_agent_that_quits_at_start_is_told_to_update() {
+        crate::agent::init_runtime();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let command = format!(
+            r#"{python} -c "import sys; sys.stderr.write('Error: profile acp does not exist\n'); sys.exit(1)""#
+        );
+        let Err(e) = start_agent(
+            "dsh",
+            &command,
+            env!("CARGO_MANIFEST_DIR"),
+            &[],
+            Duration::from_secs(10),
+            Background::Unreported,
+        )
+        .await
+        else {
+            panic!("the agent quit, so it can't start");
+        };
+        assert!(format!("{e:#}").contains("too old to run in Codync"), "{e:#}");
+    }
+
+    /// Starts each candidate as an agent answering `initialize` as the OpenCode version its command names ("broken"
+    /// doesn't start). Returns whether the agent that runs is superseded, and whether each start got its own database.
+    #[cfg(unix)]
+    async fn first_of(versions: &[&str]) -> (bool, Vec<bool>) {
+        const AGENT: &str = r#"read l; id=$(echo "$l" | sed 's/.*"id":\([0-9]*\).*/\1/'); printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"name":"OpenCode","version":"%s"}}}\n' "$id" "$0""#;
+        let candidates =
+            versions.iter().map(|v| Candidate::Ready(Cmd { program: (*v).to_owned(), args: String::new() })).collect();
+        let mut own_db = Vec::new();
+        let conn = start_first(candidates, &[], |candidate, env, _| {
+            own_db.push(env.iter().any(|(k, _)| k == "OPENCODE_DB"));
+            async move {
+                let Candidate::Ready(Cmd { program: version, .. }) = candidate else { unreachable!() };
+                anyhow::ensure!(version != "broken", "didn't start");
+                let command = format!("sh -c '{}' {version}", AGENT.replace('\'', "'\\''"));
+                start_agent("opencode", &command, "/tmp", &env, Duration::from_secs(10), Background::Unreported).await
+            }
+        })
+        .await
+        .unwrap();
+        (conn.superseded(), own_db)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_opencode_before_2_runs_only_when_nothing_after_it_starts() {
+        assert_eq!(
+            first_of(&["1.19.5", "2.2.6"]).await,
+            (false, vec![false, true]),
+            "the registry build, on its own database"
+        );
+        assert!(first_of(&["1.19.5", "broken"]).await.0, "the registry build didn't start");
+        assert!(first_of(&["1.19.5"]).await.0, "a custom command, or no registry build");
+    }
 
     #[test]
     fn variant_ids_become_options_only_when_the_agent_lists_plain_models() {
@@ -235,7 +363,7 @@ mod tests {
             )
             .unwrap()
         };
-        let settings = |cfg: &BotConfig| claude_options(cfg)["options"]["settings"].clone();
+        let settings = |cfg: &BotConfig| claude_options(cfg)["settings"].clone();
         // `null`: a client sending back a bot that had no switch.
         for off in [json!(false), Value::Null] {
             let off = settings(&bot(off));
@@ -253,7 +381,7 @@ mod tests {
     fn claude_streams_thinking_summaries() {
         let cfg: BotConfig =
             serde_json::from_value(json!({"id": "a", "name": "B", "backend": "claude", "cwd": "/work/app"})).unwrap();
-        let options = &claude_options(&cfg)["options"];
+        let options = &claude_options(&cfg);
         assert_eq!(options["extraArgs"]["thinking-display"], "summarized");
         assert!(options.get("thinking").is_none(), "whether Claude thinks stays Claude Code's");
     }

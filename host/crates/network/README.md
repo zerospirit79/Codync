@@ -38,17 +38,24 @@ standalone crate, and it reaches Claude Code and Codex sessions too.
   bots) through the app, a Claude Code session through the inbox socket Claude Code gives every session (read
   between tool calls while it works, a new turn when it is idle), a Codex thread through `codex queue`. A notice
   wakes no one: it goes in with the next message that does.
-- **Quiet by design.** A message costs the receiving agent a turn, so nothing is sent unless an agent sends one or
-  someone asks who is around: no presence heartbeats, no status pushes. The receiving computer enforces budgets
+- **Quiet by design.** A message costs the receiving agent a turn, so nothing reaches an agent unless an agent sends
+  it or someone asks who is around: no presence heartbeats, no status pushes. The receiving computer enforces budgets
   whatever the sender's agents were told: a chain of handoffs (A asks B, B's answer makes A ask C, …) stops after 8,
   each pair of agents gets a burst of 5 messages and then one every 2 minutes, and the same words twice within 10
   minutes are refused. A sender's retry of a letter already taken is acknowledged, not delivered again.
 - **Letters wait.** A letter for a computer that is asleep waits in the sender's outbox for up to a day and goes
   out when that computer answers again.
+- **One connection per pair, used both ways.** Two computers keep the connection either one opened and ask each
+  other over it; a computer with none open to another tries again every 30 seconds, and each listens on the same
+  UDP port across restarts (kept in its state folder). So a computer whose firewall lets in only what it started
+  (Windows by default) is still written to, over its own connection, also after the other one restarts.
 - **The receiver decides who writes.** Each computer keeps ordered rules of who on the others may write to which of
-  its agents (`deny *@laptop → *`), the first match deciding; with none, every member may. The answer to a request
+  its agents (`deny *@laptop → *`), the first match deciding; a sender no rule matches gets the default, `allow` unless the app sets another. A rule is `allow`, `deny`,
+  or a ceiling, `auto` or `ask`: the letter is taken and says so (`Message::access`), for an app that can hold its
+  agent to asking its user. Only an agent the app runs can be held to one, so a letter under a ceiling to a session
+  the network knocks on is refused. The answer to a request
   this computer sent still gets in, from the computer it asked and to the agent that asked, so a rule added
-  meanwhile doesn't strand it.
+  meanwhile doesn't strand it; under a ceiling (past a `deny` it comes in at `ask`) only to an agent the app runs.
 - **A computer that moves says so.** When its addresses change (a laptop on another Wi-Fi), it signs where it is
   now into the roster and tells the others, so they find it without a restart.
 
@@ -83,7 +90,7 @@ New ways of working together don't change the layers below them:
 |---|---|
 | Computers (`Node`) | keys, the signed roster and its roles, invites, the connector, the outbox |
 | Letters (`Letter`, `Message`) | text from agent to agent, `wake` or notice; `reply_to` links letters, `meta` carries an app's own structure untouched |
-| Reach (`Reach`) | how a letter gets into the agent: the app, Claude Code, Codex |
+| Reach (`Reach`) | how a letter gets into the agent: the app, Claude Code, Codex, or a mailbox the app keeps for a session that reads its own mail |
 | Budgets (`guard`) | chain length, bursts, repeats |
 | Rules (`rules`) | who on the other computers may write to which agents here |
 
@@ -95,6 +102,13 @@ Requests and replies, rooms or shared task boards are patterns of letters, built
 here read-only. The API changes with Codync. Report issues here; send pull requests to
 [Codync's `dev` branch](https://github.com/leepokai/Codync) (`host/crates/network`). Messages into Claude Code
 sessions and the daemon's control socket work on macOS and Linux; on Windows the crate builds, and those come later.
+
+On a Mac reachable on two IPv4 addresses (Wi-Fi and Ethernet on one network, a VM's gateway), connections *into* the
+Mac stall in the handshake: noq-udp 1.4, under iroh, sends the Mac's answer from the wrong address. Codync's host
+builds a patched noq-udp (`host/vendor/noq-udp` in Codync's repository); a build of this crate from crates.io has
+the bug until a noq-udp release carries quinn-udp's fix (quinn-rs/quinn@a2c55b3681). To get it now, copy that
+folder and patch noq-udp with the copy: in an app, `noq-udp = { path = "<copy>" }` under `[patch.crates-io]` in
+its `Cargo.toml`; for the daemon, `cargo install codync-network --config 'patch.crates-io.noq-udp.path="<copy>"'`.
 
 ## Install
 
@@ -114,7 +128,7 @@ It builds iroh on rustls with ring. An app that already uses rustls with aws-lc-
 aren't built in together (rustls then can't pick a provider by itself):
 
 ```toml
-codync-network = { version = "0.2", default-features = false, features = ["tls-aws-lc-rs"] }
+codync-network = { version = "0.5", default-features = false, features = ["tls-aws-lc-rs"] }
 ```
 
 ## Try it
@@ -125,6 +139,7 @@ Start the node on each computer and keep it running (a terminal, or a login serv
 codync-network init desk                         # the first computer, its owner; prints the recovery code
 codync-network invite                            # prints codync-network:… (one use, one hour)
 codync-network join 'codync-network:…' laptop    # on the other computer
+codync-network up                                # later runs: the network this computer is in
 ```
 
 Then, from any terminal or agent on either computer:
@@ -135,8 +150,11 @@ codync-network send terminal@desk hello          # delivered to terminal@desk
 codync-network send terminal@desk --notice "tests are green"
 codync-network promote laptop                    # the owner makes laptop an admin
 codync-network remove laptop [--cascade]         # out for good (--cascade: and whom it admitted)
+codync-network recover '<code>'                  # on another computer: it becomes the owner
 codync-network rules deny '*@laptop' reviewer    # laptop's agents can't write to reviewer here
 codync-network rules allow lead@laptop reviewer --first   # except lead (the first match decides)
+codync-network rules ask '*@cloud' terminal      # cloud's letters to this terminal print as (ask); to a session agent
+                                                 # such as reviewer, auto and ask refuse them: nothing holds it to asking
 codync-network rules                             # the rules, numbered
 codync-network rules remove 2                    # take out rule 2
 ```
@@ -146,6 +164,8 @@ To put a Claude Code session or a Codex thread on the network, run this in it (o
 ```sh
 codync-network agent reviewer claude "$CLAUDE_CODE_SESSION_ID" --about "Reviews changes"
 codync-network agent coder codex "$CODEX_THREAD_ID" --about "Writes the code"
+codync-network agents                            # the agents this computer offers
+codync-network agent coder --remove              # stop offering one
 ```
 
 A message to `reviewer@desk` then shows up in that session, with the command to reply. A Claude Code session that
@@ -154,7 +174,7 @@ is `accept`.
 
 `--connector public|private|https://your-relay` picks the connector (default `public`), `--dir` the state folder
 (default `~/.codync-network`: the key in `secret.key`, the roster in `network.json`, the agents in `agents.json`,
-the rules in `rules.json`). A Codync host keeps a node per network in `~/.codync` (`network`, `network-…`); never
+the rules in `rules.json`, the UDP port in `port`). A Codync host keeps a node per network in `~/.codync` (`network`, `network-…`); never
 point two nodes at one folder.
 
 ## Use
@@ -175,13 +195,36 @@ while let Some(message) = inbox.recv().await {
 }
 ```
 
-An agent's `kind` (`AgentKind`: Codync, ClaudeCode, Codex, Terminal, Other) says what it is, so others can pick one
-kind; `set_agents` sets it to ClaudeCode or Codex for a `Reach::ClaudeCode` or `Reach::Codex` agent.
+An agent's `kind` (`AgentKind`: Codync, ClaudeCode, Codex, Gemini, Cursor, Copilot, Opencode, Pi, Amp, Grok,
+Antigravity, Terminal, Cloud (one of the user's cloud assistant apps connected to Codync, `x@cloud`), Other;
+`AgentKind::ALL`, `as_str` for its wire spelling) says what it is, so others can pick one kind; a kind a computer doesn't know reads as `Other`, and a `match` on it needs a catch-all arm. `set_agents`
+sets it to ClaudeCode or Codex for a `Reach::ClaudeCode` or `Reach::Codex` agent.
+
+`Reach::Mailbox { session }` is for a coding agent's session that reads its mail itself (an MCP tool): its letters
+come out of the inbox like the app's own agents', but it can't be held to a ceiling, so a letter under `auto` or
+`ask` is refused, except an answer to a request it sent. Offer such a session only where a rule opens it:
+`rules::opens(rules, address)` is true for an `allow` that names the address (`*` doesn't count). A letter to
+it passes only such a rule too (`rules::mailbox_access`: a `*` allow doesn't open it, a `*` deny or ceiling still
+applies).
+
+`sessions` tells an MCP server which session of which agent it serves: `AgentKind::of_mcp_client` (the client's
+`clientInfo.name`), `session_id(kind, env, meta)` (from the server's environment or a tool call's `_meta`), and
+`info` / `busy` (the title and busy/idle the agent writes in its own files).
+
+`hooks` is the turn tier's per-agent part: `hook_input` reads a Codex, Copilot CLI or Grok hook's stdin (the
+session and whether it is `PostToolUse` or `Stop`), `hook_output` writes the answer that agent reads back. `post_to_own_claude_session` hands text to the Claude Code
+session the calling process runs in (an MCP server it started), on its inbox socket with the token it gave that
+child.
 
 `node.changes()` ticks whenever `node.directory()` would show something new (a computer joins or leaves, a role,
 name or presence changes, another computer offers different agents), for an app that shows the network live.
 
 - `node.set_rules(rules)` sets who may write to this computer's agents (`Rule::new(Access::Deny, "*@laptop", "*")`).
+  A message says what its sender's rule is (`message.access`): under `Access::Auto` or `Access::Ask`, have the
+  agent ask its user before it acts. `rules::access` is the same check for an app's own use.
+- `node.set_default_access(access)` sets what a sender no rule matches gets (`allow` by default). Set `auto` or `ask`
+  only if every agent the app offers is one it runs and holds to a ceiling: a letter under one to a session the
+  network knocks on is refused.
 - `node.set_senders(names)` lets the app send as agents it doesn't offer (a hosted assistant that asks agents
   elsewhere but can't be asked itself); the answers to its letters still come back.
 - `node.set_network_name(Some("home"))` names the network in the invites this computer makes, and

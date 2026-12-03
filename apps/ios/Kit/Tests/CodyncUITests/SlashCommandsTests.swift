@@ -19,12 +19,31 @@ private let installed = [("pdf", "PDF"), ("code-review", "Code Review"), ("xlsx"
 
 @Test func builtInCommandsComeFirstThenOnlyTheBotsOwnSkills() throws {
     let offered = try bot(#"{"id":"b","skills":["pdf","code-review"],"fastModeSupport":"offered"}"#)
-    #expect(SlashCommands.list(for: offered, query: "", skills: installed).map(\.name) == ["fast", "pdf", "code-review"])
+    #expect(SlashCommands.list(for: offered, query: "", skills: installed).map(\.name) == ["fast", "side", "pdf", "code-review"])
     #expect(SlashCommands.list(for: offered, query: "review", skills: installed).map(\.name) == ["code-review"])
     #expect(SlashCommands.list(for: offered, query: "new", skills: installed).isEmpty, "a new session is in the bot's menu")
     #expect(SlashCommands.list(for: try bot(#"{"id":"b","skills":["pdf"]}"#), query: "xl", skills: installed).isEmpty)
-    #expect(SlashCommands.list(for: try bot(#"{"id":"b"}"#), query: "", skills: []).map(\.name) == ["fast"], "offered until the agent says otherwise")
-    #expect(SlashCommands.list(for: try bot(#"{"id":"b","fastModeSupport":"unsupported"}"#), query: "", skills: []).isEmpty, "no Fast mode on offer")
+    #expect(SlashCommands.list(for: try bot(#"{"id":"b"}"#), query: "", skills: []).map(\.name) == ["fast", "side"], "offered until the agent says otherwise")
+    #expect(SlashCommands.list(for: try bot(#"{"id":"b","fastModeSupport":"unsupported"}"#), query: "", skills: []).map(\.name) == ["side"], "no Fast mode on offer")
+}
+
+@Test func aBotsAgentCommandsFollowItsSkillsMatchedByName() throws {
+    let commands = #"[{"name":"review","description":"Review the changes"},{"name":"compact","hint":"what to keep"}]"#
+    let claude = try bot(#"{"id":"b","backend":"claude","skills":["pdf"],"fastModeSupport":"unsupported","agentCommands":\#(commands)}"#)
+    let list = SlashCommands.list(for: claude, query: "", skills: installed)
+    #expect(list.map(\.name) == ["side", "pdf", "review", "compact"])
+    #expect(list[2].action == .agent(name: "review", agent: "claude"))
+    #expect(list[3].detail == "what to keep", "the hint stands in for a missing description")
+    #expect(SlashCommands.list(for: claude, query: "rev", skills: installed).map(\.name) == ["review"])
+    let fallback = #"{"step":1,"agent":"codex","since":0}"#
+    let onFallback = try bot(#"{"id":"b","backend":"claude","fastModeSupport":"unsupported","agentStep":\#(fallback),"agentCommands":\#(commands)}"#)
+    #expect(SlashCommands.list(for: onFallback, query: "rev", skills: []).first?.action == .agent(name: "review", agent: "codex"))
+    let groups = SlashCommands.groups(list)
+    #expect(groups.map(\.agent) == [nil, "claude"], "Codync's, then the agent's")
+    #expect(groups.map { $0.commands.map(\.name) } == [["side", "pdf"], ["review", "compact"]])
+    let group = try bot(#"{"id":"g","kind":"group","members":["b"],"agentCommands":\#(commands)}"#)
+    #expect(SlashCommands.list(for: group, members: [claude], query: "", skills: installed).map(\.name) == ["pdf"],
+            "a group has no agent of its own")
 }
 
 @Test func aGroupListsItsMembersFastModeAndTheirSkills() throws {
@@ -65,6 +84,24 @@ private let installed = [("pdf", "PDF"), ("code-review", "Code Review"), ("xlsx"
     #expect(SlashCommands.builtIn(for: offered, draft: "/new") == nil, "reaches the agent as typed")
     #expect(SlashCommands.builtIn(for: offered, draft: "/fast please") == nil)
     #expect(SlashCommands.builtIn(for: try bot(#"{"id":"b","fastModeSupport":"unsupported"}"#), draft: "/fast") == nil, "without Fast mode it reaches the agent")
+    #expect(SlashCommands.builtIn(for: offered, draft: "/side")?.action == .side, "a bare /side fills in the question")
+    #expect(SlashCommands.builtIn(for: offered, draft: "/side", hostVersion: "2.54.0") == nil, "an older host would run it as a turn")
+    #expect(SlashCommands.list(for: offered, query: "side", skills: [], hostVersion: "2.54.0").isEmpty)
+    #expect(SlashCommands.builtIn(for: offered, draft: "/side", hostVersion: "2.55.0")?.action == .side)
+    let group = try bot(#"{"id":"g","kind":"group","members":["b"]}"#)
+    #expect(SlashCommands.list(for: group, members: [offered], query: "side", skills: []).isEmpty, "not in a group")
+}
+
+@Test func aMentionStartsAfterASpaceAndAFullNameEndsIt() throws {
+    let members = [try bot(#"{"id":"a","name":"Alpha"}"#), try bot(#"{"id":"t","name":"Alpha Two"}"#)]
+    #expect(mentionQuery("@", members: members) == "")
+    #expect(mentionQuery("hi @Re", members: members) == "Re")
+    #expect(mentionQuery("mail@host", members: members) == nil)
+    #expect(mentionQuery("@" + String(repeating: "x", count: 25), members: members) == nil)
+    #expect(mentionQuery("@Alpha\nnext", members: members) == nil)
+    #expect(mentionQuery("meet @ home", members: members) == nil, "an @ and a space is ordinary text")
+    #expect(mentionQuery("@alpha ", members: members) == nil)
+    #expect(mentionQuery("@Alpha T", members: members) == "Alpha T", "a longer name can still be typed")
 }
 
 @MainActor @Test func theCommandListHugsItsRowsAndScrollsPastItsCap() {
@@ -72,7 +109,7 @@ private let installed = [("pdf", "PDF"), ("code-review", "Code Review"), ("xlsx"
         let commands = (0..<count).map {
             SlashCommand(name: "s\($0)", icon: "bolt", title: "Skill \($0)", detail: "", warning: false, action: .skill("s\($0)"))
         }
-        return UIHostingController(rootView: CommandList(commands: commands) { _ in })
+        return UIHostingController(rootView: CommandList(commands: commands, agentRegistry: { $0 }, agentName: { $0 }) { _ in })
             .sizeThatFits(in: CGSize(width: 390, height: 2000)).height
     }
     #expect(height(2) < 140, "two rows, not the 280-point cap")

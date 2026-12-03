@@ -5,16 +5,65 @@ import java.util.Base64
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.*
 
 @Serializable data class AgentBackend(val id: String, val name: String, val installed: Boolean = false,
     val available: Boolean = false, val description: String? = null, val installHint: String = "",
     val signedIn: Boolean? = null, val canInstall: Boolean = false, val curated: Boolean = false,
-    val registry: String? = null, val node: String? = null) {
+    val registry: String? = null, val node: String? = null,
+    /** Its login profiles beside the default one (null from older hosts: the feature hides). */
+    val loginProfiles: List<LoginProfile>? = null,
+    /** The default login profile: the login the computer already has, as the user named it and who it signs in. */
+    val defaultLoginProfile: DefaultLoginProfile? = null,
+    /**
+     * How an `account` login profile signs in: `terminal` (its CLI, in a setup terminal) or `browser` (the agent itself, in a
+     * browser on the computer). Null: the agent keeps one sign-in of its own, so only API key profiles can be added.
+     */
+    val loginProfileSignIn: String? = null,
+    /** The variable names its API key usually goes in, to start an API key profile's form with. */
+    val loginKeys: List<String> = emptyList()) {
     /** Runs on Node.js and the computer has none yet. */
     val needsNode: Boolean get() = node == "missing"
+    /** Its login profiles sign in through the agent, in a browser on the computer: no terminal opens. */
+    val signsInBrowser: Boolean get() = loginProfileSignIn == "browser"
 }
+/** What a [LoginProfile] is: the agent's own sign-in, in a folder of the profile's, or environment variables the host keeps. */
+@Serializable(LoginProfileKindSerializer::class)
+enum class LoginProfileKind(val wire: String) { Account("account"), ApiKey("apiKey") }
+/** A kind a newer host adds reads as an account (as on iOS), so the agent list still decodes. */
+internal object LoginProfileKindSerializer : KSerializer<LoginProfileKind> {
+    override val descriptor = PrimitiveSerialDescriptor("LoginProfileKind", PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): LoginProfileKind =
+        decoder.decodeString().let { wire -> LoginProfileKind.entries.firstOrNull { it.wire == wire } ?: LoginProfileKind.Account }
+    override fun serialize(encoder: Encoder, value: LoginProfileKind) = encoder.encodeString(value.wire)
+}
+/**
+ * One more login to an agent, beside the one the computer already has. An API key profile's variable names are [vars];
+ * their values never leave the host. [name]: what to call it (the user's [label], else who it signs in, once it has);
+ * [email]: who it signs in.
+ */
+@Serializable data class LoginProfile(val id: String, val name: String? = null, val signedIn: Boolean = false,
+    val label: String? = null, val email: String? = null, val kind: LoginProfileKind = LoginProfileKind.Account,
+    val vars: List<String> = emptyList())
+/** The login the computer already has, named like a [LoginProfile]. */
+@Serializable data class DefaultLoginProfile(val name: String? = null, val label: String? = null, val email: String? = null)
+/** The login profiles a bot on this agent can pick: the signed-in ones, and the bot's [own] even when it isn't (so its row shows it). */
+fun AgentBackend.loginProfileChoices(own: String?): List<LoginProfile> = loginProfiles.orEmpty().filter { it.signedIn || it.id == own }
+
+/** One variable in an API key profile's form. [saved]: the profile has it already (type to replace); [named]: its name is given, not typed. */
+data class KeyRow(val name: String = "", val value: String = "", val saved: Boolean = false, val named: Boolean = saved)
+/** The rows the form opens with: the profile's variables, else the agent's usual ones, else one to name. */
+fun AgentBackend.keyRows(profile: LoginProfile): List<KeyRow> =
+    profile.vars.map { KeyRow(it, saved = true) }.ifEmpty { loginKeys.map { KeyRow(it, named = true) } }.ifEmpty { listOf(KeyRow()) }
+/** What Save sends: each typed value under its name, and "" for each of [removed] (a saved variable taken off). */
+fun List<KeyRow>.keysToSave(removed: Collection<String> = emptyList()): Map<String, String> =
+    removed.associateWith { "" } + filter { it.name.isNotBlank() && it.value.isNotEmpty() }.associate { it.name.trim() to it.value }
 @Serializable data class AgentAuth(val signedIn: Boolean? = null, val detail: String? = null,
     val methods: List<AgentAuthMethod> = emptyList(), val savedEnv: List<String> = emptyList(), val login: Boolean = false)
 @Serializable data class AgentAuthMethod(val id: String, val name: String, val description: String? = null,
@@ -56,11 +105,21 @@ interface TerminalSink {
     fun reset()
     fun input(enabled: Boolean)
 }
+/** Why a setup terminal gave up (analytics `setup_terminal_failed`). */
+enum class SetupTerminalFailure(val wire: String) { Start("start"), Reconnect("reconnect"), Gone("gone"), Input("input") }
+/**
+ * [link]: the sign-in link the output printed last, for Copy link. [term]: the terminal it attached to, once the computer
+ * answered. [latest]: what it printed last, for a one-line status; empty until it printed anything past its command line.
+ */
 data class SetupTerminalState(val starting: Boolean = true, val connected: Boolean = false,
-    val exitCode: Int? = null, val error: String? = null)
+    val exitCode: Int? = null, val error: String? = null, val failure: SetupTerminalFailure? = null, val link: String? = null,
+    val term: String? = null, val latest: String = "")
 
-/** Screen ownership and account ownership are separate: leaving closes the PTY, rotation replays it. */
-class SetupTerminalSession(parent: CoroutineScope, private val transport: SetupTerminalTransport) {
+/**
+ * Screen ownership and account ownership are separate: leaving closes the PTY, rotation replays it. [keepsRunning]: an
+ * install, which runs on the computer on its own, so leaving only stops watching it (its Stop closes it on purpose).
+ */
+class SetupTerminalSession(parent: CoroutineScope, private val transport: SetupTerminalTransport, private val keepsRunning: Boolean = false) {
     private val job = SupervisorJob(parent.coroutineContext[Job])
     private val scope = CoroutineScope(parent.coroutineContext + job)
     private val mutableState = MutableStateFlow(SetupTerminalState())
@@ -70,43 +129,54 @@ class SetupTerminalSession(parent: CoroutineScope, private val transport: SetupT
     private var size = 80 to 24
     private var sentSize = size
     private var closed = false
+    /** Stop was asked for: the run ends even when it is an install, which otherwise runs on. */
+    private var stopRequested = false
     private var inputFailed = false
     private var queuedBytes = 0
     private val commands = Channel<ByteArray?>(64) // null asks the one ordered sender to synchronize size.
     private var outputJob: Job? = null
     private var inputJob: Job? = null
     private var sink: TerminalSink? = null
+    /** The latest output, read for the state's `link`. */
+    private var recent = ""
     private val startJob = scope.launch {
         try {
             val initial = size
             val id = transport.setup(initial.first, initial.second)
             term = id; sentSize = initial
             if (closed) return@launch
-            mutableState.update { it.copy(starting = false) }
+            mutableState.update { it.copy(starting = false, term = id) }
             started.complete(id)
             commands.trySend(null)
             inputJob = scope.launch {
                 try {
                     for (bytes in commands) {
-                        if (size != sentSize) { val next = size; transport.resize(id, next.first, next.second); sentSize = next }
+                        // While the app is away its connection is down: keys and sizes wait for it to come back.
+                        transport.awaitActive()
+                        if (size != sentSize) {
+                            val next = size
+                            // Not sent: the next reattach sends it again.
+                            try { transport.resize(id, next.first, next.second); sentSize = next }
+                            catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) {}
+                        }
                         if (bytes != null) {
                             try { transport.input(id, bytes) } finally { queuedBytes -= bytes.size; bytes.fill(0) }
                         }
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { failInput("Terminal input wasn't confirmed. Leave this terminal and check the computer before starting again.") }
+                catch (_: Exception) { failInput("Terminal input wasn't confirmed. Leave this terminal and check the computer before starting again.", SetupTerminalFailure.Input) }
             }
             // Account retirement also owns cleanup, before its channel is removed.
             awaitCancellation()
         } catch (cancelled: CancellationException) { started.cancel(); throw cancelled }
         catch (_: Exception) {
             started.completeExceptionally(IOException("Couldn't start agent setup. Check the computer and try again."))
-            mutableState.update { it.copy(starting = false, error = "Couldn't start agent setup. Check the computer and try again.") }
+            mutableState.update { it.copy(starting = false, error = "Couldn't start agent setup. Check the computer and try again.", failure = SetupTerminalFailure.Start) }
         } finally {
             job.cancel()
             commands.close()
             while (true) { val remaining = commands.tryReceive(); if (remaining.isFailure) break; remaining.getOrNull()?.fill(0) }
-            term?.let { closeRemote(it) }
+            if (!keepsRunning || stopRequested) term?.let { closeRemote(it) }
         }
     }
 
@@ -119,12 +189,14 @@ class SetupTerminalSession(parent: CoroutineScope, private val transport: SetupT
             while (!closed) {
                 try {
                     transport.awaitActive()
-                    target.reset(); target.input(!inputFailed && state.value.exitCode == null)
+                    target.reset(); recent = ""; target.input(!inputFailed && state.value.exitCode == null)
+                    // A size that didn't reach the computer while it was away goes now.
+                    commands.trySend(null)
                     mutableState.update { it.copy(connected = true, error = if (inputFailed) it.error else null) }
                     transport.output(id).collect { event ->
                         attempts = 0
                         when (event) {
-                            is TerminalEvent.Output -> target.write(event.bytes)
+                            is TerminalEvent.Output -> { target.write(event.bytes); read(event.bytes) }
                             is TerminalEvent.Exit -> { target.input(false); mutableState.update { it.copy(exitCode = event.code, connected = false) } }
                         }
                     }
@@ -133,29 +205,44 @@ class SetupTerminalSession(parent: CoroutineScope, private val transport: SetupT
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     target.input(false); mutableState.update { it.copy(connected = false) }
-                    if (error is HostError && error.status == 404 || ++attempts > 5) {
-                        mutableState.update { it.copy(error = "This setup terminal is unavailable. Go back and check the agent again.") }; return@launch
+                    val gone = error is HostError && error.status == 404
+                    if (gone || ++attempts > 5) {
+                        mutableState.update { it.copy(error = "This setup terminal is unavailable. Go back and check the agent again.",
+                            failure = if (gone) SetupTerminalFailure.Gone else SetupTerminalFailure.Reconnect) }
+                        return@launch
                     }
                 }
                 delay(1_000)
             }
         }
     }
+    private fun read(bytes: ByteArray) {
+        recent = (recent + bytes.toString(Charsets.UTF_8)).takeLast(32_000)
+        SignInLink.find(recent)?.let { link -> if (link != state.value.link) mutableState.update { it.copy(link = link) } }
+        val line = TermText.lastLine(recent)
+        if (line != state.value.latest) mutableState.update { it.copy(latest = line) }
+    }
+    /** Everything it printed (the latest 32 000 characters), as plain text: Copy log. */
+    fun plainLog(): String = TermText.plain(recent)
+    /** What the user copied (a sign-in code), typed into the terminal. */
+    fun paste(text: String) { if (text.isNotEmpty()) type(text.toByteArray()) }
     fun detach(target: TerminalSink) { if (sink === target) { target.input(false); sink = null; outputJob?.cancel(); outputJob = null } }
     fun type(bytes: ByteArray) {
         if (bytes.isEmpty()) return
         if (closed || inputFailed || !state.value.connected || state.value.exitCode != null) { bytes.fill(0); return }
         if (bytes.size > 64 * 1024 || queuedBytes + bytes.size > 256 * 1024) {
-            bytes.fill(0); failInput("Terminal input filled its queue. Leave this terminal and check the computer before starting again.")
+            bytes.fill(0); failInput("Terminal input filled its queue. Leave this terminal and check the computer before starting again.", SetupTerminalFailure.Input)
             return
         }
         queuedBytes += bytes.size
         if (commands.trySend(bytes).isFailure) {
             queuedBytes -= bytes.size; bytes.fill(0)
-            failInput("Terminal input filled its queue. Leave this terminal and check the computer before starting again.")
+            failInput("Terminal input filled its queue. Leave this terminal and check the computer before starting again.", SetupTerminalFailure.Input)
         }
     }
-    private fun failInput(message: String) { inputFailed = true; sink?.input(false); inputJob?.cancel(); commands.close(); mutableState.update { it.copy(error = message) } }
+    private fun failInput(message: String, failure: SetupTerminalFailure) {
+        inputFailed = true; sink?.input(false); inputJob?.cancel(); commands.close(); mutableState.update { it.copy(error = message, failure = failure) }
+    }
     fun resized(cols: Int, rows: Int) { size = cols.coerceIn(20, 500) to rows.coerceIn(4, 500); commands.trySend(null) }
     fun close() {
         if (closed) return
@@ -163,6 +250,11 @@ class SetupTerminalSession(parent: CoroutineScope, private val transport: SetupT
         mutableState.update { it.copy(connected = false) }
         // A setup reply can arrive after Back. Keep waiting for its ID so we can close that PTY.
         if (term != null) startJob.cancel()
+    }
+    /** Stop: ends the run, now or as soon as the computer says which it is. */
+    fun stop() {
+        stopRequested = true
+        close()
     }
     suspend fun closeAndJoin() { close(); startJob.cancelAndJoin(); job.cancelAndJoin() }
     private suspend fun closeRemote(id: String) = withContext(NonCancellable) {

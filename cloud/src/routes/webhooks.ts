@@ -1,6 +1,7 @@
 // Clerk webhooks: a deleted user takes their account, devices, grants and computers with them.
 
 import { Webhook } from "svix";
+import { forgetCloud } from "../cloud-machines";
 import type { Env } from "../index";
 import { ApiError, audit, notify, revokeGrants, type Ctx } from "./common";
 import { deleteComputerIcons } from "./icons";
@@ -54,6 +55,9 @@ async function deleteAccount(env: Env, userId: string, now: number): Promise<voi
       `UPDATE access_requests SET status = 'cancelled', decided_at = ?1
        WHERE status = 'pending' AND (user_id = ?2 OR computer_id IN (SELECT id FROM computers WHERE owner_user_id = ?2))`,
     ).bind(now, userId),
+    // Its cloud assistant apps go with it; retired addresses mean nothing without the account.
+    env.DB.prepare("DELETE FROM assistant_clients WHERE owner_user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM assistant_retired WHERE owner_user_id = ?").bind(userId),
     audit(env, "system", "account.delete", userId, "ok", now),
   ]);
   const computers = new Set([...blocks.keys(), ...owned.results.map((r) => r.id)]);
@@ -62,4 +66,5 @@ async function deleteAccount(env: Env, userId: string, now: number): Promise<voi
   await env.DB.prepare("UPDATE computers SET owner_user_id = NULL, claimed_at = NULL, updated_at = ? WHERE owner_user_id = ?")
     .bind(now, userId).run();
   await Promise.all(owned.results.map(({ id }) => notify(env, id)));
+  await forgetCloud(env, userId, now);
 }

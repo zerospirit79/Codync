@@ -56,7 +56,7 @@ struct ArtifactView: View {
             content
         }
         .safeAreaInset(edge: .bottom) {
-            // An artifact published without a card (a routine run, another bot's request) has nothing to reply to.
+            // An artifact published without a card (a group chat, another bot's request) has nothing to reply to.
             if let artifact, artifact.entryId != nil {
                 Composer(botId: botId, replyingTo: .constant(nil), artifact: artifact)
             }
@@ -64,7 +64,9 @@ struct ArtifactView: View {
         .background(Palette.background)
         .onAppear { model.loadArtifact(target.id, botId: botId) }
         .onChange(of: model.artifacts.newest(target.id)) { model.loadArtifact(target.id, botId: botId) }
-        .codyncSheet(item: $renaming) { ArtifactRenameSheet(artifact: $0) }
+        .codyncSheet(item: $renaming) { artifact in
+            RenameSheet("Rename artifact", prompt: "Artifact title", name: artifact.title) { try await model.renameArtifact(artifact, title: $0) }
+        }
         .artifactShareSheet($sharing)
         .tracked(.screenViewed(.artifact))
         .codyncDialog("Couldn't open the artifact",

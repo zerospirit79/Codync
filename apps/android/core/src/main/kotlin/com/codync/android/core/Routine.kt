@@ -6,6 +6,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import java.util.Locale
 
 /** Schedules execute on the host. Raw triggers retain fields the mobile editor does not edit. */
 @Serializable data class Routine(
@@ -14,9 +15,14 @@ import java.time.format.FormatStyle
     val createdAt: Long = 0, val updatedAt: Long = 0,
     val triggerDescriptions: List<String> = emptyList(), val nextRunAt: Long? = null,
     val timeoutSeconds: Int? = null, val lastError: String? = null,
+    /** The folder its runs work in, each in a thread of its own; null: where the bot works. */
+    val folder: String? = null,
 ) {
     val keepsOriginal: Boolean get() = triggers.size != 1 || triggers.single()["type"]?.jsonPrimitive?.content !in listOf("cron", "webhook")
     val hasWebhook: Boolean get() = triggers.any { it["type"]?.jsonPrimitive?.content in listOf("webhook", "event") }
+
+    /** When it runs: each schedule line through `tr`, joined. */
+    fun scheduleLine(tr: (String) -> String = { it }): String = triggerDescriptions.joinToString(" · ", transform = tr)
 }
 
 @Serializable data class RoutineRun(
@@ -40,13 +46,29 @@ import java.time.format.FormatStyle
     }
 }
 
-@Serializable data class RoutineListing(val routines: List<Routine>, val runs: List<RoutineRun>) {
-    fun summary(routine: Routine): String {
-        runs.firstOrNull { it.routineId == routine.id && it.isActive }?.let { return it.label }
-        if (routine.lastError != null) return "Schedule needs attention"
+/** A deadline a bot set for itself: one later turn in its own chat, then it is gone (iOS `FollowUp`). */
+@Serializable data class FollowUp(val id: String, val botId: String, val at: Long, val note: String, val createdAt: Long = 0) {
+    /** When it happens, for its row: the time today, the date too on another day, as [locale] writes them. */
+    fun line(locale: Locale, now: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault()): String {
+        // Due and waiting its turn behind what the bot is doing.
+        if (at <= now) return "Follow-up due now"
+        val due = Instant.ofEpochMilli(at).atZone(zone)
+        val today = due.toLocalDate() == Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+        val format = if (today) DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+            else DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+        return "Follow-up at " + due.format(format.withLocale(locale))
+    }
+}
+
+/** `followUps`: the ones still waiting (a host from before them sends none). */
+@Serializable data class RoutineListing(val routines: List<Routine>, val runs: List<RoutineRun>, val followUps: List<FollowUp> = emptyList()) {
+    /** The row's second line, in `tr`'s language: what's happening now, else when it runs. */
+    fun summary(routine: Routine, tr: (String) -> String = { it }): String {
+        runs.firstOrNull { it.routineId == routine.id && it.isActive }?.let { return tr(it.label) }
+        if (routine.lastError != null) return tr("Schedule needs attention")
         runs.firstOrNull { it.routineId == routine.id }?.takeIf { it.status in listOf("failed", "interrupted") }
-            ?.let { return "Last run ${it.label.lowercase()}" }
-        return routine.triggerDescriptions.joinToString(" · ")
+            ?.let { return tr("Last run {status}").replace("{status}", tr(it.label).lowercase()) }
+        return routine.scheduleLine(tr)
     }
 }
 
@@ -90,23 +112,37 @@ val routineRepeats = listOf("hourly" to "Hourly", "daily" to "Daily", "weekdays"
         ?.get("expression")?.jsonPrimitive?.content
 }
 
-@Serializable data class RoutineWebhook(val url: String? = null, val localUrl: String, val key: String, val connected: Boolean)
+@Serializable data class RoutineWebhook(val url: String? = null, val needsAccount: Boolean = false, val localUrl: String, val key: String, val connected: Boolean)
+
+enum class TimeoutUnit { Hour, Minute, Second }
+
+/**
+ * The timeouts the phones offer (seconds), 1 minute to the host's 24-hour limit; a routine's own other value (one typed
+ * on the desktop, or set by the bot) is kept among them, in order. iOS `Routine.timeoutChoices`.
+ */
+fun routineTimeoutChoices(saved: Long?): List<Long> {
+    val presets = listOf(60L, 300L, 600L, 900L, 1800L, 3600L, 7200L, 10800L, 21600L, 43200L, 86400L)
+    if (saved == null || saved <= 0 || saved in presets) return presets
+    return (presets + saved).sorted()
+}
 
 data class RoutineDraft(val id: String? = null, val name: String = "", val instruction: String = "",
-    val schedule: RoutineScheduleDraft = RoutineScheduleDraft(), val timeoutSeconds: String = "3600") {
-    /** The timeout in words: whole hours, else whole minutes, else seconds; anything else as typed. */
-    val timeoutText: String get() {
-        val seconds = timeoutSeconds.toLongOrNull() ?: return "${timeoutSeconds}s"
-        val (amount, unit) = when {
-            seconds > 0 && seconds % 3600 == 0L -> seconds / 3600 to "hour"
-            seconds > 0 && seconds % 60 == 0L -> seconds / 60 to "minute"
-            else -> seconds to "second"
+    val schedule: RoutineScheduleDraft = RoutineScheduleDraft(), val timeoutSeconds: String = "3600",
+    /** The run folder, sent whole each time: null puts it back to the bot's folder. */
+    val folder: String? = null) {
+    /** The timeout as whole hours, else whole minutes, else seconds; null when it isn't a number (shown as typed). */
+    val timeoutParts: Pair<Long, TimeoutUnit>? get() {
+        val seconds = timeoutSeconds.toLongOrNull() ?: return null
+        return when {
+            seconds > 0 && seconds % 3600 == 0L -> seconds / 3600 to TimeoutUnit.Hour
+            seconds > 0 && seconds % 60 == 0L -> seconds / 60 to TimeoutUnit.Minute
+            else -> seconds to TimeoutUnit.Second
         }
-        return "$amount $unit${if (amount == 1L) "" else "s"}"
     }
 
     fun body(botId: String): JsonObject = buildJsonObject {
         put("botId", botId); id?.let { put("id", it) }; put("name", name); put("instruction", instruction)
         put("schedule", WireJson.encodeToJsonElement(schedule)); put("timeoutSeconds", timeoutSeconds)
+        put("folder", folder)
     }
 }

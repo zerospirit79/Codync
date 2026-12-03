@@ -75,12 +75,32 @@ pub struct BotConfig {
     pub backend: String,
     #[serde(default)]
     pub command: Option<String>,
-    /// Empty for a group.
+    /// The login profile it runs on (`agent::login_profiles`). None: the default one, the login this computer
+    /// already has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_profile: Option<String>,
+    /// The bot's own folder (`agent::workspace::path`), always; empty for a group. A thread's: the folder it works
+    /// in (a project, a worktree of one, or its bot's own folder).
     #[serde(default)]
     pub cwd: String,
+    /// The folder the agent's sessions open in, when it isn't the bot's own folder: an adopted session keeps the
+    /// folder it was working in. None: `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
+    /// The pi task folder this bot continues (`console::pi`): the console finds the bot a task already has by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_task: Option<String>,
+    /// The user's folders the bot sends work to (`hub::projects`): absolute paths, no two alike, the first its
+    /// default. Never a thread's or a group's.
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// Per project (a path in `projects`): the ignored folders of its main checkout, relative to it, that each new
+    /// worktree of it links to (`node_modules`), so a thread there doesn't fill them again (`chat::work::fill`).
+    #[serde(default)]
+    pub shared_folders: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub permission: Permission,
-    /// The agent mode to work in (see `agent::modes`): its own id, or `auto` for its Auto mode under any id (an agent
+    /// The agent mode to work in (see `codync_agent::modes`): its own id, or `auto` for its Auto mode under any id (an agent
     /// without one keeps its own). None: the mode its sessions open in, the agent's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -95,6 +115,13 @@ pub struct BotConfig {
     /// Agents that carry on, in order, when the bot's own can't answer (see `agent::fallback`).
     #[serde(default)]
     pub fallbacks: Vec<Fallback>,
+    /// Advisor mode: the agent the bot's threads run on when it isn't the chat's own (`agent::fallback::threads`);
+    /// none: the chat's, with the chat's fallbacks.
+    #[serde(default)]
+    pub thread_agent: Option<Fallback>,
+    /// In Advisor mode, the agents that carry on, in order, when the threads' own can't answer.
+    #[serde(default)]
+    pub thread_fallbacks: Vec<Fallback>,
     /// The bot may set its own fallbacks (`chat` server's `set_fallbacks`). On unless the user turns it off.
     #[serde(default = "yes")]
     pub self_fallbacks: bool,
@@ -110,6 +137,15 @@ pub struct BotConfig {
     pub position: i64,
     #[serde(default)]
     pub hidden: bool,
+    /// The computer's box for threads without a bot (`chat::work::plain`): they run an agent on its own, told
+    /// nothing of Codync's (no instructions, memory, tools or connectors). Always hidden; apps that know it keep it
+    /// out of every list of bots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
+    /// The workflow a thread was started to build (`Setup::workflow`): its workflow tools read, save and run that
+    /// one only, and the thread gets them even without a bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
     /// The roster section it shows in; none when unset. Trimmed and checked (`hub::sections`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
@@ -146,17 +182,138 @@ pub struct BotConfig {
     /// it got it sends `null` where there is no switch.
     #[serde(default, deserialize_with = "null_as_false")]
     pub harness_memory: bool,
+    /// When Codync summarizes the bot's chat ahead of time (see `agent::bot::compaction`); only for an agent it can
+    /// ask to, and the apps show it only there. `null` and values from a newer app read as the default.
+    #[serde(default)]
+    pub compaction: codync_mem::compaction::Threshold,
     /// Created without a name: the host names it from its first conversations (see `naming`)
     /// until the user renames it.
     #[serde(default)]
     pub auto_name: bool,
+    /// Set on a thread bot: the bot whose work it does away from the chat (see `chat::work`). It has its own actor,
+    /// agent process, session and transcript; clients never see it as a bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_of: Option<String>,
+    /// The most threads that work on the bot's box at once (see `chat::work`): 1 to [`MAX_THREADS`], or `None`
+    /// (`null` on the wire and in the store) for no ceiling. Saved without the field: [`DEFAULT_THREADS`]. Apps from
+    /// before `hello.unlimitedThreads` read `null` as a host without the setting: they hide it and never send it.
+    #[serde(default = "default_max_threads")]
+    pub max_threads: Option<u8>,
+    /// When a thread of the bot's own work or the user's gets a git worktree of its own (see
+    /// `chat::work::worktree`). Only matters where the thread's folder is in a repository.
+    #[serde(default)]
+    pub worktree_mode: WorktreeMode,
+    /// Near its agent's usage limit the bot runs one thread at a time (`slowNearLimit`, see `chat::work::dispatch`):
+    /// on unless the user turns it off, which lets it run up to `max_threads` all the same.
+    #[serde(default = "yes")]
+    pub slow_near_limit: bool,
     #[serde(default)]
     pub created_at: i64,
+}
+
+/// When a thread gets a git worktree (`worktreeMode`; older apps read and send `threadWorktrees`, a bool).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WorktreeMode {
+    /// Never: every thread works in its folder.
+    Off,
+    /// When another thread of the bot works in the same checkout.
+    #[default]
+    SideBySide,
+    /// Every thread of the bot's own work or the user's, the first included.
+    Always,
+}
+
+impl WorktreeMode {
+    /// `threadWorktrees` on the wire: on unless off.
+    pub fn as_bool(self) -> bool {
+        self != Self::Off
+    }
+
+    /// The mode an older app means by `threadWorktrees` (`on`) over the saved `self`: on keeps Always, off is off.
+    #[must_use]
+    pub fn with_switch(self, on: bool) -> Self {
+        match (on, self) {
+            (false, _) => Self::Off,
+            (true, Self::Off) => Self::SideBySide,
+            (true, mode) => mode,
+        }
+    }
+}
+
+/// The most threads a bot may be set to run at once.
+pub const MAX_THREADS: u8 = 6;
+/// The threads a bot runs at once unless the user changed it.
+pub const DEFAULT_THREADS: u8 = 3;
+
+#[expect(clippy::unnecessary_wraps, reason = "serde's default for an Option field")]
+fn default_max_threads() -> Option<u8> {
+    Some(DEFAULT_THREADS)
+}
+
+/// A thread bot's id starts with this; a bot's and a group's are plain UUIDs.
+pub const THREAD_PREFIX: &str = "thread-";
+
+/// A group reply thread's id starts with this (a thread bot's prefix too): `chat::group::thread`.
+pub const ROOM_PREFIX: &str = "thread-room-";
+
+/// A thread bot started before this release keeps the id it had: its transcript, session and cards are keyed by it.
+const OLD_THREAD_PREFIX: &str = "task-";
+
+/// SQL for "`column` is a thread bot's id", for the queries that keep thread bots and their transcripts apart.
+pub(super) fn thread_ids(column: &str) -> String {
+    format!("({column} GLOB '{THREAD_PREFIX}*' OR {column} GLOB '{OLD_THREAD_PREFIX}*')")
+}
+
+/// Whether `id` is a thread bot's (and so a chat no client lists).
+pub fn is_thread_id(id: &str) -> bool {
+    id.starts_with(THREAD_PREFIX) || id.starts_with(OLD_THREAD_PREFIX)
+}
+
+/// Whether `id` is a group reply thread's (`chat::group::thread`).
+pub fn is_room_id(id: &str) -> bool {
+    id.starts_with(ROOM_PREFIX)
 }
 
 impl BotConfig {
     pub fn is_group(&self) -> bool {
         self.kind == BotKind::Group
+    }
+
+    pub fn is_thread(&self) -> bool {
+        self.thread_of.is_some()
+    }
+
+    /// A group reply thread (`chat::group::thread`): its bot answering one group, outside the box.
+    pub fn is_room(&self) -> bool {
+        self.is_thread() && is_room_id(&self.id)
+    }
+
+    /// A thread of the bot's box, on a task: a thread that isn't a group reply thread.
+    pub fn in_box(&self) -> bool {
+        self.is_thread() && !self.is_room()
+    }
+
+    /// The bot it is to the user: a thread's bot, else itself.
+    pub fn owner(&self) -> &str {
+        self.thread_of.as_deref().unwrap_or(&self.id)
+    }
+
+    /// This config under its owner's id: what memory and the instruction snapshot key on, so a thread reads and
+    /// writes its bot's.
+    #[must_use]
+    pub fn as_owner(&self) -> Self {
+        Self { id: self.owner().to_owned(), thread_of: None, ..self.clone() }
+    }
+
+    /// The steps the bot runs besides its own agent: its fallbacks and, in Advisor mode, its threads' agent and theirs.
+    pub fn fallback_steps(&self) -> impl Iterator<Item = &Fallback> {
+        self.fallbacks.iter().chain(&self.thread_agent).chain(&self.thread_fallbacks)
+    }
+
+    /// [`Self::fallback_steps`], to change.
+    pub fn fallback_steps_mut(&mut self) -> impl Iterator<Item = &mut Fallback> {
+        self.fallbacks.iter_mut().chain(&mut self.thread_agent).chain(&mut self.thread_fallbacks)
     }
 }
 
@@ -167,6 +324,10 @@ pub struct Fallback {
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The login profile this step runs on (`agent::login_profiles`). None: the default one. Always on the wire,
+    /// `null` for none: an edit that leaves the key out keeps the saved one (`hub::patch`).
+    #[serde(default)]
+    pub login_profile: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -224,6 +385,13 @@ pub struct Entry {
     pub updated_at: i64,
 }
 
+impl Entry {
+    /// A message the chat shows as one: the user's, or an agent's finished reply.
+    pub fn is_message(&self) -> bool {
+        self.kind == EntryKind::User.as_str() || (self.kind == EntryKind::Agent.as_str() && self.data["final"] == true)
+    }
+}
+
 /// A message's text, or the names of its files when it has none.
 pub fn message_text(data: &Value) -> String {
     match data["text"].as_str().unwrap_or_default() {
@@ -254,6 +422,40 @@ pub struct BotRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_bot_is_known_by_its_id_new_or_from_before_this_release() {
+        assert!(is_thread_id("thread-1") && is_thread_id("task-1") && !is_thread_id("b1"));
+        assert_eq!(thread_ids("id"), "(id GLOB 'thread-*' OR id GLOB 'task-*')");
+    }
+
+    #[test]
+    fn the_old_names_of_a_bots_thread_settings_are_no_longer_read() {
+        // Stored bots were renamed once (`schema::migrate_9`); `updateBot` takes only the new names.
+        let old = serde_json::json!({"id": "b", "name": "B", "backend": "claude", "taskOf": "b1",
+            "maxAgents": 5, "taskWorktrees": false});
+        let cfg: BotConfig = serde_json::from_value(old).expect("a bot");
+        assert_eq!(
+            (cfg.thread_of, cfg.max_threads, cfg.worktree_mode),
+            (None, Some(DEFAULT_THREADS), WorktreeMode::SideBySide)
+        );
+    }
+
+    #[test]
+    fn a_bot_without_a_ceiling_is_saved_as_null_and_one_without_the_field_runs_three() {
+        let bot = |extra: Value| -> BotConfig {
+            let mut v = serde_json::json!({"id": "b", "name": "B", "backend": "claude"});
+            v.as_object_mut().expect("an object").extend(extra.as_object().expect("an object").clone());
+            serde_json::from_value(v).expect("a bot")
+        };
+        assert_eq!(bot(serde_json::json!({})).max_threads, Some(DEFAULT_THREADS), "left out: the default");
+        let unlimited = bot(serde_json::json!({"maxThreads": null}));
+        assert_eq!(unlimited.max_threads, None);
+        let saved = serde_json::to_value(&unlimited).expect("json");
+        assert!(saved["maxThreads"].is_null() && saved.get("maxThreads").is_some(), "kept as null, never left out");
+        assert_eq!(serde_json::from_value::<BotConfig>(saved).expect("a bot").max_threads, None, "round trip");
+        assert_eq!(bot(serde_json::json!({"maxThreads": 5})).max_threads, Some(5));
+    }
 
     #[test]
     fn permission_wire_values_round_trip() {

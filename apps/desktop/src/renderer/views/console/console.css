@@ -1,0 +1,520 @@
+/* Agent console: one sheet with Agents, Processes, pi tasks and Restore. */
+.agent-console {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  color: var(--text);
+  font-size: var(--text-body);
+}
+.console-tabs {
+  padding: 0 22px 12px;
+}
+.console-tabs .tab-choice {
+  justify-content: flex-start;
+}
+.console-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.console-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 22px 12px;
+}
+.console-toolbar .switch {
+  width: fit-content;
+  flex: 0 0 auto;
+  gap: 8px;
+}
+.console-toolbar > span:not(.spacer),
+.console-toolbar > .styled-button {
+  flex: none;
+  white-space: nowrap;
+}
+.console-toolbar > .console-input {
+  flex: 1 1 240px;
+  min-width: 160px;
+}
+.console-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-s);
+  background: var(--code-background);
+  color: var(--text);
+  font: inherit;
+  min-width: 0;
+}
+.console-input::placeholder {
+  color: var(--tertiary);
+}
+.console-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 22px 18px;
+}
+.console-section-title {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  margin: 18px 0 8px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--secondary);
+}
+.console-section-title:first-child {
+  margin-top: 0;
+}
+.console-section-title span {
+  font-weight: 400;
+  color: var(--tertiary);
+  text-transform: none;
+  letter-spacing: 0;
+}
+.console-card .styled-button {
+  flex: none;
+  white-space: nowrap;
+}
+.console-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+}
+.console-card.compact {
+  padding: 10px 14px;
+}
+.console-agent-icon {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  background: rgba(var(--text-rgb), 0.06);
+}
+.console-subrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-left: 40px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  min-width: 0;
+}
+.console-mono {
+  font-family: var(--mono);
+  font-size: var(--text-caption);
+}
+.console-pid {
+  flex: none;
+  color: var(--tertiary);
+}
+.console-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: rgba(var(--text-rgb), 0.07);
+  color: var(--secondary);
+}
+.console-badge.green { background: rgba(52, 199, 89, 0.16); color: rgb(30, 150, 70); }
+.console-badge.red { background: rgba(255, 59, 48, 0.15); color: rgb(200, 40, 32); }
+.console-badge.orange { background: rgba(255, 159, 10, 0.18); color: rgb(180, 106, 0); }
+.console-badge.blue { background: rgba(0, 122, 255, 0.14); color: rgb(0, 100, 210); }
+.console-loading,
+.console-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 24px;
+  text-align: center;
+}
+.console-loading {
+  flex-direction: row;
+  justify-content: flex-start;
+  padding: 20px 22px;
+}
+.console-error,
+.console-ok {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 22px 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: rgba(255, 59, 48, 0.10);
+  color: rgb(190, 40, 32);
+}
+.console-ok {
+  background: rgba(52, 199, 89, 0.12);
+  color: rgb(30, 140, 66);
+}
+.console-note {
+  margin-top: 14px;
+  line-height: 1.4;
+  max-width: 70ch;
+}
+.console-filter {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-s);
+  background: rgba(var(--text-rgb), 0.06);
+  flex: none;
+}
+.console-filter button {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: calc(var(--radius-s) - 1px);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+.console-filter button.on {
+  background: var(--background);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.console-process {
+  padding: 9px 12px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}
+.console-process-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.console-process-meta {
+  display: flex;
+  gap: 16px;
+  padding: 5px 0 0 4px;
+  color: var(--tertiary);
+  min-width: 0;
+}
+.console-process-meta span {
+  max-width: 46%;
+}
+.console-pre {
+  margin: 0;
+  padding: 12px;
+  max-height: 100%;
+  overflow: auto;
+  border-radius: var(--radius-s);
+  background: var(--code-background);
+  font-family: var(--mono);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* pi tasks: a list on the left, the feed and PROGRESS.md on the right. */
+.pi-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
+  gap: 14px;
+  padding: 0 22px 16px;
+}
+.pi-list {
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pi-task {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: var(--radius-m);
+  text-align: left;
+  color: var(--text);
+}
+.pi-task:hover {
+  background: rgba(var(--text-rgb), 0.05);
+}
+.pi-task.selected {
+  background: rgba(var(--text-rgb), 0.09);
+}
+.pi-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--tertiary);
+}
+.pi-dot.running { background: rgb(52, 199, 89); box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18); }
+.pi-dot.failed { background: rgb(255, 59, 48); }
+.pi-dot.attention { background: rgb(255, 159, 10); }
+.pi-dot.done { background: rgb(0, 122, 255); }
+.pi-task-name,
+.pi-task-meta {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pi-task-name {
+  font-weight: 500;
+}
+.pi-task-meta {
+  margin-top: 2px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.pi-detail {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: auto;
+}
+.pi-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 4px 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.pi-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 0;
+}
+.pi-actions .console-input {
+  flex: 1 1 220px;
+  min-width: 140px;
+}
+.pi-actions .styled-button,
+.pi-actions .choice-picker {
+  flex: none;
+  white-space: nowrap;
+}
+.pi-columns {
+  flex: 1;
+  min-height: 260px;
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 14px;
+}
+.pi-feed,
+.pi-progress {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+  overflow: auto;
+}
+.pi-event {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid rgba(var(--text-rgb), 0.05);
+}
+.pi-event:last-child {
+  border-bottom: none;
+}
+.pi-event-n {
+  flex: none;
+  color: var(--tertiary);
+}
+.pi-event-kind {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--secondary);
+  text-transform: uppercase;
+}
+.pi-event.result .pi-event-kind {
+  color: rgb(30, 140, 66);
+}
+.pi-event.result .pi-event-text {
+  color: var(--secondary);
+}
+.pi-event-text {
+  margin-top: 2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+  max-height: 4.3em;
+  overflow: hidden;
+}
+
+/* pi-watch's "now" block: phases and the bar, the running timer, the counters. */
+.pi-watch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+}
+.pi-phases {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.pi-phases-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: var(--text-caption);
+}
+.pi-phase-track {
+  flex: 1 1 120px;
+  min-width: 70px;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(var(--text-rgb), 0.1);
+  overflow: hidden;
+}
+.pi-phase-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: rgb(52, 199, 89);
+  transition: width 0.2s ease;
+}
+.pi-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.pi-chip {
+  padding: 1px 7px;
+  border-radius: 9px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--secondary);
+  background: rgba(var(--text-rgb), 0.06);
+}
+.pi-chip.done {
+  color: rgb(30, 140, 66);
+  background: rgba(52, 199, 89, 0.14);
+}
+.pi-chip.current {
+  color: rgb(176, 108, 0);
+  background: rgba(255, 159, 10, 0.18);
+  font-weight: 600;
+}
+.pi-state,
+.pi-doing,
+.pi-counters {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--text-caption);
+}
+.pi-counters {
+  gap: 14px;
+  color: var(--secondary);
+}
+.pi-state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tertiary);
+}
+.pi-state-dot.live {
+  background: rgb(52, 199, 89);
+  box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18);
+}
+.pi-muted {
+  color: var(--tertiary);
+}
+.pi-strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.pi-bad {
+  color: rgb(255, 59, 48);
+}
+.pi-loop {
+  font-size: var(--text-caption);
+  color: rgb(255, 59, 48);
+}
+.pi-task-elapsed,
+.pi-task-frac {
+  flex: none;
+  font-size: 11px;
+  color: var(--tertiary);
+}
+.pi-feed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.pi-session-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pi-session-label {
+  font-size: 11px;
+  color: var(--secondary);
+}
+.pi-nav {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--secondary);
+  font-size: 15px;
+  line-height: 1;
+}
+.pi-nav:hover:not(:disabled) {
+  background: rgba(var(--text-rgb), 0.08);
+  color: var(--text);
+}
+.pi-nav:disabled {
+  opacity: 0.35;
+}
+.pi-event-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--tertiary);
+}
+.pi-event-body {
+  min-width: 0;
+  flex: 1;
+}
+.pi-event.call .pi-event-kind {
+  color: rgb(0, 122, 255);
+}
+.pi-event.bad .pi-event-kind,
+.pi-event.bad .pi-event-text {
+  color: rgb(255, 59, 48);
+}

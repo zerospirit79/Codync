@@ -108,11 +108,14 @@ public struct UsageTicks: View {
     let percent: Double
     let tint: Color
     let height: CGFloat
+    /// The color from 90% on.
+    let full: Color
 
-    public init(percent: Double, tint: Color, height: CGFloat = 16) {
+    public init(percent: Double, tint: Color, height: CGFloat = 16, full: Color = Palette.danger) {
         self.percent = percent
         self.tint = tint
         self.height = height
+        self.full = full
     }
 
     public var body: some View {
@@ -120,7 +123,7 @@ public struct UsageTicks: View {
             let count = max(1, Int(geometry.size.width / 4))
             let value = percent.isFinite ? min(100, max(0, percent)) : 0
             let filled = Int((Double(count) * value / 100).rounded())
-            let color = value >= 90 ? Palette.danger : tint
+            let color = value >= 90 ? full : tint
             HStack(spacing: 1.5) {
                 ForEach(0..<count, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 1)
@@ -142,7 +145,7 @@ public extension Usage {
     /// Illustrative data only: widget placeholders and explicitly labelled previews.
     static var widgetPreview: Usage {
         let json = """
-        {"providers":[{"id":"claude","name":"Claude","source":"claude","updatedAt":0,"windows":[
+        {"providers":[{"id":"claude","name":"Claude Code","source":"claude","updatedAt":0,"windows":[
           {"id":"five_hour","label":"5-hour","percent":16,"resetsText":"3h 20m"},{"id":"seven_day","label":"Weekly","percent":59,"resetsText":"2d 6h"}]},
          {"id":"codex","name":"Codex","source":"sessions","updatedAt":0,"windows":[
           {"id":"primary","label":"5-hour","percent":8,"resetsText":"2h 10m"},{"id":"secondary","label":"Weekly","percent":27,"resetsText":"4d 2h"}]}]}
@@ -158,7 +161,7 @@ public struct BotsWidgetCard: View {
     let links: [String: URL]
 
     public init(bots: [Bot], wide: Bool, large: Bool = false, links: [String: URL] = [:]) {
-        self.bots = bots.filter { !$0.hidden }
+        self.bots = bots.filter(\.showsInWidgets)
         self.wide = wide
         self.large = large
         self.links = links
@@ -166,12 +169,12 @@ public struct BotsWidgetCard: View {
 
     private var ordered: [Bot] {
         bots.sorted {
-            let rank: (Bot) -> Int = { $0.needsInput ? 0 : $0.isWorking ? 1 : 2 }
+            let rank: (Bot) -> Int = { $0.needsYouOutside ? 0 : $0.isBusyOutside ? 1 : 2 }
             return rank($0) == rank($1) ? $0.lastAt > $1.lastAt : rank($0) < rank($1)
         }
     }
-    private var needs: Int { bots.filter(\.needsInput).count }
-    private var working: Int { bots.filter { $0.isWorking && !$0.needsInput }.count }
+    private var needs: Int { bots.filter(\.needsYouOutside).count }
+    private var working: Int { bots.filter { $0.isBusyOutside && !$0.needsYouOutside }.count }
     private var count: Int { needs > 0 ? needs : working > 0 ? working : bots.count }
     private var label: String { needs > 0 ? (needs == 1 ? "Needs you" : "Need you") : working > 0 ? "Working" : bots.isEmpty ? "No bots yet" : "All quiet" }
 
@@ -255,15 +258,15 @@ public struct BotsWidgetCard: View {
             CharacterAvatar(bot: bot, size: 24, still: true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(widgetName(bot)).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.text)
-                if bot.isWorking, !bot.activity.isEmpty {
-                    Text(L10n.tr(bot.activity)).font(.system(size: 10)).foregroundStyle(Palette.secondary)
+                if bot.isBusyOutside, !bot.outsideLine().isEmpty {
+                    Text(bot.outsideLine()).font(.system(size: 10)).foregroundStyle(Palette.secondary)
                         .contentTransition(.interpolate)
                 }
             }
             .lineLimit(1)
             Spacer(minLength: 4)
             Text(L10n.tr(state.label))
-                .font(.system(size: 10, weight: bot.needsInput ? .semibold : .regular))
+                .font(.system(size: 10, weight: bot.needsYouOutside ? .semibold : .regular))
                 .foregroundStyle(state.tint)
                 .lineLimit(1)
                 .contentTransition(.interpolate)
@@ -280,9 +283,9 @@ func widgetName(_ bot: Bot) -> String {
 public extension Bot {
     /// The state word the widgets show and its color: only what needs you (or failed) stands out.
     var widgetState: (label: String, tint: Color) {
-        if needsInput { return ("Needs you", Palette.attention) }
-        if status == "error" { return ("Failed", Palette.danger) }
-        if isWorking { return ("Working", Palette.text) }
+        if needsYouOutside { return ("Needs you", Palette.attention) }
+        if outsideStatus == "error" { return ("Failed", Palette.danger) }
+        if isBusyOutside { return ("Working", Palette.text) }
         return ("Ready", Palette.secondary)
     }
 }
@@ -300,13 +303,14 @@ public struct BotsTeamCard: View {
         self.opens = opens
     }
 
-    /// The bots in their four spots: picks first (a deleted pick falls back to automatic).
+    /// The bots in their four spots: picks first (a deleted pick or a group room falls back to automatic).
     public static func slots(bots: [Bot], picks: [String?]) -> [Bot?] {
+        let bots = bots.filter(\.showsInWidgets)
         let byId = Dictionary(bots.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let picked = (0..<4).map { i in i < picks.count ? picks[i].flatMap { byId[$0] } : nil }
         let taken = Set(picked.compactMap { $0?.id })
-        var queue = bots.filter { !$0.hidden && !taken.contains($0.id) }.sorted {
-            let rank: (Bot) -> Int = { $0.needsInput ? 0 : $0.isWorking ? 1 : 2 }
+        var queue = bots.filter { !taken.contains($0.id) }.sorted {
+            let rank: (Bot) -> Int = { $0.needsYouOutside ? 0 : $0.isBusyOutside ? 1 : 2 }
             return rank($0) == rank($1) ? $0.lastAt > $1.lastAt : rank($0) < rank($1)
         }[...]
         return picked.map { $0 ?? queue.popFirst() }
@@ -352,7 +356,7 @@ public struct BotsTeamCard: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Palette.bubbleAgent, in: RoundedRectangle(cornerRadius: 16))
         .overlay(alignment: .topTrailing) {
-            if bot.isWorking || bot.status == "error" {
+            if bot.isBusyOutside || bot.outsideStatus == "error" {
                 Circle().fill(bot.widgetState.tint).frame(width: 7, height: 7).padding(7)
             }
         }

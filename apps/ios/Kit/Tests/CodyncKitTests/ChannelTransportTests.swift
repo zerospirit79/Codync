@@ -127,15 +127,42 @@ private func fakeDialer() -> (Dialer, AsyncStream<FakeSocket>) {
     }, sockets)
 }
 
+/// These tests answer the handshake themselves. A direct address gets 1.5 s in the app; on a
+/// busy runner the test is not scheduled in time, the attempt is cancelled, and the test waits
+/// until its limit.
+private func testChannel(_ computer: Computer, pairingCode: String? = nil, dial: @escaping Dialer) -> ChannelTransport {
+    ChannelTransport(computer: computer, identity: v.identity, pairingCode: pairingCode, dial: dial,
+                     directBudget: .seconds(20), watchesNetwork: false)
+}
+
 private func helloBody() -> [String: Any] { [
     "hostId": "h1", "name": "Studio", "version": "3.0.0", "os": "macos", "backends": [], "rev": 0,
     "computerId": v.str("keys", "computerId"), "signKey": v.str("keys", "hostSignPub"), "boxKey": v.str("keys", "hostBoxPub"),
     "urls": ["http://10.0.0.2:19222"], "cloud": "https://cloud.example.dev", "device": "macstudio",
 ] }
 
+extension ChannelTransport {
+    fileprivate func hasComputerObserver() -> Bool { !computerObservers.isEmpty }
+}
+
 private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> Bool) async -> LinkState? {
     for await s in states where match(s) { return s }
     return nil
+}
+
+@Test(.timeLimit(.minutes(1))) func withNoRelayAnAddressFoundOnTheNetworkIsDialed() async throws {
+    let (dial, sockets) = fakeDialer()
+    var computer = v.computer
+    computer.cloud = nil
+    computer.urls = []
+    let t = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial, watchesNetwork: false,
+                             discovered: { _ in ["http://192.168.1.9:19222"] })
+    await t.start()
+    var socketIterator = sockets.makeAsyncIterator()
+    let socket = try #require(await socketIterator.next())
+    guard case let .direct(url) = socket.endpoint else { Issue.record("not direct"); return }
+    #expect(url.absoluteString == "ws://192.168.1.9:19222/channel?v=1")
+    await t.shutdown()
 }
 
 @Test(.timeLimit(.minutes(1))) func directChannelMultiplexesCallsAndStreams() async throws {
@@ -143,7 +170,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     var computer = v.computer
     computer.boxKey = nil
     computer.urls = ["http://127.0.0.1:1"]
-    let t = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial, watchesNetwork: false)
+    let t = testChannel(computer, dial: dial)
     let a = t.states()
     let b = t.states()
     let updates = t.computerUpdates()
@@ -163,9 +190,21 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     // The transport asks for hello by itself and merges what it learns.
     let first = try await host.receive()
     #expect(first["m"] as? String == "hello")
+    // Subscribe before answering. The merge is yielded once; a listener that
+    // attaches after the actor has already applied hello never sees it, and the
+    // test then sits until its time limit. On a busy runner that lost the race
+    // every retry.
+    let waiter = Task {
+        var iterator = updates.makeAsyncIterator()
+        return await iterator.next()
+    }
+    let subscribed = ContinuousClock.now + .seconds(5)
+    while await !t.hasComputerObserver() {
+        try #require(ContinuousClock.now < subscribed)
+        await Task.yield()
+    }
     try await host.send(["id": first["id"] ?? 0, "ok": helloBody()])
-    var updated = updates.makeAsyncIterator()
-    let merged = try #require(await updated.next())
+    let merged = try #require(await waiter.value)
     #expect(merged.boxKey == v.str("keys", "hostBoxPub"))
     #expect(merged.urls == ["http://10.0.0.2:19222"])
     #expect(merged.cloud?.absoluteString == "https://cloud.example.dev")
@@ -222,7 +261,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     let (dial, sockets) = fakeDialer()
     var computer = v.computer
     computer.urls = ["http://127.0.0.1:1"]
-    let t = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial, watchesNetwork: false)
+    let t = testChannel(computer, dial: dial)
     await t.start()
     var it = sockets.makeAsyncIterator()
     var host = HostSide(try #require(await it.next()))
@@ -252,7 +291,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     let (dial, sockets) = fakeDialer()
     var computer = v.computer
     computer.urls = ["http://127.0.0.1:1"]
-    let t = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial, watchesNetwork: false)
+    let t = testChannel(computer, dial: dial)
     await t.start()
     var it = sockets.makeAsyncIterator()
     var host = HostSide(try #require(await it.next()))
@@ -266,7 +305,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     var computer = v.computer
     computer.urls = ["http://192.168.1.20:19222"]
     computer.cloud = URL(string: "https://cloud.example.dev")
-    let t = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial, watchesNetwork: false)
+    let t = testChannel(computer, dial: dial)
     await t.start()
     let screenRoute = Task { try await t.screenRelayRequired() }
     var it = sockets.makeAsyncIterator()
@@ -292,7 +331,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
 
     computer.route = .cloudflareFirst
     let (dial, sockets) = fakeDialer()
-    let first = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial, watchesNetwork: false)
+    let first = testChannel(computer, dial: dial)
     await first.start()
     var it = sockets.makeAsyncIterator()
     let socket = try #require(await it.next())
@@ -301,7 +340,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
 
     computer.route = .directOnly
     let (dial2, sockets2) = fakeDialer()
-    let second = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial2, watchesNetwork: false)
+    let second = testChannel(computer, dial: dial2)
     await second.start()
     var it2 = sockets2.makeAsyncIterator()
     let stranger = HostSide(try #require(await it2.next()))
@@ -317,7 +356,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     var computer = v.computer
     computer.urls = []
     computer.cloud = URL(string: "https://cloud.example.dev")
-    let t = ChannelTransport(computer: computer, identity: v.identity, pairingCode: nil, dial: dial, watchesNetwork: false)
+    let t = testChannel(computer, dial: dial)
     let mailbox = t.mailboxEvents()
     await t.start()
     var it = sockets.makeAsyncIterator()
@@ -332,6 +371,10 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     let seen = Date(milliseconds: 1_790_000_000_000)
     #expect(await t.settled(within: .seconds(5)) == .hostOffline(lastSeen: seen))
     await #expect(throws: HostError.computerOffline(lastSeen: seen)) { _ = try await t.call("hello", body: Data(), timeout: 1) }
+
+    // The relay is waking it (a cloud computer asleep): still offline, the mailbox too, but on its way.
+    await relay.push(["t": "presence", "online": false, "lastSeenAt": 1_790_000_000_000, "waking": 1_790_000_100_000])
+    #expect(await waitFor(t.states()) { $0 == .hostOffline(lastSeen: seen, waking: true) } == .hostOffline(lastSeen: seen, waking: true))
 
     // Queue a message: it goes out sealed for the host's box key.
     let nonce = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
@@ -395,7 +438,7 @@ private func waitFor(_ states: AsyncStream<LinkState>, _ match: (LinkState) -> B
     var computer = v.computer
     computer.urls = ["http://127.0.0.1:1"]
     let code = v.str("pairing", "code")
-    let t = ChannelTransport(computer: computer, identity: v.identity, pairingCode: code, dial: dial, watchesNetwork: false)
+    let t = testChannel(computer, pairingCode: code, dial: dial)
     await t.start()
     var it = sockets.makeAsyncIterator()
     let socket = try #require(await it.next())

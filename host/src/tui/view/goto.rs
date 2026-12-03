@@ -4,7 +4,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::super::app::{ACTIONS, Action, App, Click, FILTERS, GotoItem, Mark};
+use super::super::app::{ACTIONS, Action, App, Click, FILTERS, GotoItem, Mark, palette_label};
 use super::super::l10n::tr;
 use super::super::md::truncate;
 use super::buffer::{centered, frame_box, hline, put, put_line, restyle, rput};
@@ -58,7 +58,7 @@ pub(super) fn goto(buf: &mut Buffer, area: Rect, app: &mut App, g: &super::super
                     restyle(buf, Rect::new(inner.x - 1, y, inner.width + 2, 1), t.sel);
                 }
                 app.hits.clicks.push((Rect::new(inner.x - 1, y, inner.width + 2, 1), Click::Bot(id.clone())));
-                let (gl, gs) = glyph(app, b.mark());
+                let (gl, gs) = glyph(app, b.roster_mark());
                 put(buf, inner.x, y, 1, gl, gs.patch(base));
                 put_line(buf, inner.x + 2, y, 2, &avatar(app, b));
                 put(buf, inner.x + 5, y, 10, &b.name, t.bold.patch(base));
@@ -78,21 +78,17 @@ pub(super) fn goto(buf: &mut Buffer, area: Rect, app: &mut App, g: &super::super
             GotoItem::Action(a) => {
                 let style = action_row(buf, inner, list_top, &mut y, &mut shown_actions, sel);
                 if let Some((label, key, _)) = ACTIONS.iter().find(|x| x.2 == *a) {
-                    let shown = tr(label);
+                    let shown = palette_label(label, *a);
                     put(buf, inner.x + 2, y, inner.width, &shown, style);
                     let language = super::super::l10n::language_title();
-                    let hint = match (a, app.analytics) {
-                        (Action::Analytics, Some(true)) => "on",
-                        (Action::Analytics, Some(false)) => "off",
-                        (Action::Analytics, None) => "",
-                        (Action::Language, _) => language.as_ref(),
-                        (Action::ThinkingDetails, _) => {
-                            if super::super::details::enabled() {
-                                "on"
-                            } else {
-                                "off"
-                            }
-                        }
+                    let hint = match a {
+                        Action::Analytics => on_off(app.analytics),
+                        Action::AutoOrder => on_off(app.auto_order),
+                        // The computer's choice now.
+                        Action::ThreadKeep(days) if app.thread_keep_days == Some(*days) => "✓",
+                        Action::ComputerName => app.host.as_str(),
+                        Action::Language => language.as_ref(),
+                        Action::ThinkingDetails => on_off(Some(super::super::details::enabled())),
                         _ => key,
                     };
                     rput(buf, inner.right(), y, hint, t.dim.patch(base));
@@ -146,5 +142,14 @@ fn action_row(buf: &mut Buffer, inner: Rect, list_top: u16, y: &mut u16, titled:
         t.bold.patch(t.sel)
     } else {
         t.secondary.patch(t.panel)
+    }
+}
+
+/// A switch's hint in the palette: blank until the host says where it stands.
+fn on_off(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "",
     }
 }

@@ -1,11 +1,14 @@
-import { isChat, type AccessRequest, type CloudStatus, type Entry, type PairingRequest } from '@shared/models'
+import { isChat, unseen, type AccessRequest, type CloudStatus, type Entry, type Hello, type PairingRequest } from '@shared/models'
 import { isOutsideLoadedWindow, snapshotFloors } from '@shared/mirror-window'
+import { clearsOnOpen } from '@shared/dot'
 import { HostClient, HostError, type HostEvent } from '../client/host-client'
+import { fetchWorkflow, fetchWorkflowRun, fetchWorkflowStep, listWorkflows, workflowRuns } from '../views/workflows/api'
 import { undoOnFailure } from '../lib/undo-on-failure'
 import { BotMirror, type Connection } from './bot-mirror'
 import { Artifacts } from './artifacts'
 import type { CallCue } from '@shared/calls'
-import { trNow } from '../lib/l10n.ts'
+import type { RelayAbsence } from '@shared/ipc'
+import { trNow } from '../lib/tr-now.ts'
 
 const REFRESH_TIMEOUT = 20_000
 const DROP_GRACE = 5000
@@ -14,9 +17,13 @@ const ACTION_PATIENCE = 20_000
 const MISMATCH_RECHECK = 30_000
 /** The mismatch recheck while an update asked from here runs, so the notice leaves soon after. */
 const UPDATE_RECHECK = 5_000
+/** Raise when the app starts to need a field the rows it cached may lack (4: the work rows' `origin` and `dot`). */
+const MIRROR_FORMAT = 4
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const same = (a: Connection, b: Connection) => a.kind === b.kind && JSON.stringify(a) === JSON.stringify(b)
+/** A computer the relay says isn't connected. */
+const absent = (presence: RelayAbsence): Connection => ({ kind: 'computerOffline', lastSeen: null, waking: presence === 'waking' })
 
 /** Each chat's entries that `keep` accepts; chats left empty go. */
 function keptEntries(entries: Map<string, Entry[]>, keep: (e: Entry) => boolean) {
@@ -26,6 +33,14 @@ function keptEntries(entries: Map<string, Entry[]>, keep: (e: Entry) => boolean)
     if (rest.length) kept.set(id, rest)
   }
   return kept
+}
+
+/**
+ * The mirror format and the host's store schema (its version on a host that sends none): updates of the app or
+ * the host that keep both keep the cached copy and its cursor.
+ */
+function syncStamp(hello: Hello) {
+  return `${MIRROR_FORMAT}:${hello.schema == null ? hello.version : `schema ${hello.schema}`}`
 }
 
 /**
@@ -42,7 +57,9 @@ export class BotSync extends BotMirror {
   private heldDrop: Connection | null = null
   private dropTimer: ReturnType<typeof setTimeout> | null = null
   private closeEvents: (() => void) | null = null
+  private closePresence: (() => void) | null = null
   private eventsLoop = 0
+  private paused = false
   private rewound = false
   /** The `since` the current events connection asked for, and the per-bot floors snapshotted at its `hello`. */
   private requestedSince = 0
@@ -57,23 +74,45 @@ export class BotSync extends BotMirror {
     this.stopTransport()
     if (this.saveTimer) clearTimeout(this.saveTimer)
     this.onRosterChanged = null
+    this.onAlert = null
     this.onComputerChanged = null
     this.client = null
     this.selection = null
   }
 
+  /** A store paused before it started (a window nobody looks at) connects on `resume`. */
   start() {
-    this.restartStream()
+    if (!this.paused) this.restartStream()
   }
 
   restartStream() {
     if (this.retired) return
+    this.paused = false
     this.stopTransport()
     if (this.connection.kind !== 'online') this.setConnection({ kind: 'connecting' })
     const transport = this.makeTransport()
-    this.client = new HostClient(transport)
-    this.hostRoute = this.isLoopback ? 'loopback' : null
+    this.client = new HostClient(transport, this.hostVersion?.version)
+    this.hostRoute = transport.route ?? null
+    // The relay says at once when the computer is away or on its way; a waiting call only says so when it gives up.
+    this.closePresence = transport.onPresence?.((p) => this.setConnection(p === 'online' ? { kind: 'connecting' } : absent(p))) ?? null
     this.runEvents(this.client)
+  }
+
+  /**
+   * Lets go of a cloud computer while nobody looks at the window, so it can sleep: the events stream stops and
+   * the channel closes behind it. Its bots and chats stay; `resume` (or any action) reconnects, and until it has,
+   * it reads as connecting rather than as it was (it may have gone to sleep meanwhile).
+   */
+  pause() {
+    if (this.retired || this.paused) return
+    this.paused = true
+    this.stopTransport()
+    this.connection = { kind: 'connecting' }
+    this.changed()
+  }
+
+  resume() {
+    if (this.paused) this.restartStream()
   }
 
   /** Manual refresh waits for the new stream to answer, independently of the online grace period. */
@@ -96,6 +135,8 @@ export class BotSync extends BotMirror {
     this.eventsLoop++
     this.closeEvents?.()
     this.closeEvents = null
+    this.closePresence?.()
+    this.closePresence = null
     if (this.dropTimer) clearTimeout(this.dropTimer)
     this.dropTimer = null
     this.heldDrop = null
@@ -162,8 +203,11 @@ export class BotSync extends BotMirror {
         }
         if (!alive()) return
         await new Promise<void>((resolve, reject) => {
+          // A refetch the link cut short starts over: only one whole catch-up says what the computer still has.
+          if (this.refetched) this.refetchAll()
           this.requestedSince = this.rev
           this.floors = new Map()
+          let catchUpLeft = 0
           this.closeEvents = client.events(
             this.requestedSince,
             'desktop',
@@ -173,6 +217,13 @@ export class BotSync extends BotMirror {
               backoff = 1000
               this.apply(event)
               this.finishRefresh?.()
+              // An event that restarted the stream leaves the refetch to the new one.
+              if (!alive()) return
+              // A host before 2.32.0 doesn't say how long its catch-up is: the held entries go first.
+              if (event.type === 'hello') catchUpLeft = event.catchUp ?? 0
+              else if (catchUpLeft > 0) catchUpLeft--
+              else return
+              if (catchUpLeft === 0) this.finishRefetch()
             },
             (error) => (error ? reject(error) : resolve()),
           )
@@ -181,7 +232,7 @@ export class BotSync extends BotMirror {
         if (!alive()) return
         const message = error instanceof Error ? error.message : String(error)
         this.finishRefresh?.(new Error(message))
-        this.setConnection({ kind: 'offline', message })
+        this.setConnection(error instanceof HostError && error.presence ? absent(error.presence) : { kind: 'offline', message })
         if (error instanceof HostError && error.status === 401) return
       }
       if (!alive()) return
@@ -205,22 +256,29 @@ export class BotSync extends BotMirror {
     if (this.retired || loop !== this.eventsLoop || epoch !== this.iconsEpoch) return
     this.iconsRevision = -1
     this.hello = h
+    this.olderThreads.reset()
+    if (h.workflows === true) void this.reloadWorkflowMirror()
+    else this.workflows = []
     this.applyIcons(h.icons ?? {}, h.iconsRevision)
+    this.noteSyncStamp(syncStamp(h))
     this.noteHostVersion({ version: h.version, minApp: h.minApp })
     if (this.isLoopback) this.updateComputer((c) => ({ ...c, name: h.name, device: h.device ?? c.device }))
     this.changed()
   }
 
+  /** A copy synced under another mirror format or host schema may lack fields or hold rows a migration changed: fetch it all again, underneath what's shown. */
+  private noteSyncStamp(stamp: string) {
+    if (this.cacheStamp !== null && this.cacheStamp !== stamp) this.refetchAll()
+    this.cacheStamp = stamp
+  }
+
   private noteHostVersion(next: { version: string; minApp?: string | null }) {
-    const cached = this.cacheStamp !== null && this.cacheStamp !== `${this.appVersion}/${next.version}`
-    if (cached || (this.hostVersion && this.hostVersion.version !== next.version)) {
-      // A different host version or app build: data may carry new fields, so fetch it all again.
-      this.refetchAll()
+    if (this.hostVersion && this.hostVersion.version !== next.version) {
+      // Another host: its update is done, and what the last one sent no longer says anything.
       this.rewound = false
       this.unreadable = false
       this.hostUpdate = null
     }
-    this.cacheStamp = null
     this.hostVersion = next
   }
 
@@ -235,7 +293,13 @@ export class BotSync extends BotMirror {
         if (event.icons) this.applyIcons(event.icons)
         this.usage = event.usage
         this.screen = event.screen
-        this.network = event.network
+        this.setNetwork(event.network)
+        // A run that ended while this app was away is no news: only changes seen live are.
+        this.resyncAgentSetups(event.agentSetups ?? [])
+        this.runsSetups = event.agentSetups !== null
+        if (this.hello) this.hello = { ...this.hello, workflows: event.workflows }
+        if (event.workflows) void this.reloadWorkflowMirror()
+        else this.workflows = []
         if (event.rev < this.rev) this.rev = 0
         this.floors = snapshotFloors(this.entries, this.rev === 0 ? 0 : this.requestedSince)
         break
@@ -243,7 +307,9 @@ export class BotSync extends BotMirror {
         this.putHostBot(event.bot)
         this.bump(event.bot.rev)
         this.onRosterChanged?.()
-        if (event.bot.unread > 0) this.acknowledgeVisible(event.bot.id)
+        if (unseen(event.bot) > 0) this.acknowledgeVisible(event.bot.id)
+        // A thread on screen whose row says something new (never amber: answering is what clears that).
+        for (const task of event.bot.work) if (task.thread && clearsOnOpen(task.dot)) this.acknowledgeVisible(task.thread)
         break
       case 'botDeleted':
         this.composerDrafts.removeBot(event.id)
@@ -260,8 +326,20 @@ export class BotSync extends BotMirror {
         this.bump(event.entry.rev)
         this.acknowledgeVisible(event.entry.botId, event.entry)
         break
+      case 'threadEntry':
+        this.mergeThread(event.thread, [event.entry])
+        this.bump(event.entry.rev)
+        this.acknowledgeVisible(event.thread, event.entry)
+        break
       case 'usage':
         this.usage = event.usage
+        break
+      case 'models':
+        this.keepModels(event.backend, event.loginProfile, event.models)
+        break
+      case 'alert':
+        // A thread's alert is no news while that thread is on screen; a chat's, while that chat is.
+        if (!this.isReading(event.alert.threadId ?? event.alert.botId)) this.onAlert?.(event.alert)
         break
       case 'artifact':
         this.artifacts.upsert(event.artifact)
@@ -278,8 +356,22 @@ export class BotSync extends BotMirror {
       case 'cloud':
         this.cloud = event.cloud
         break
+      case 'name':
+        this.setHostName(event.name)
+        break
+      case 'autoOrder':
+        this.showAutoOrder(event.enabled)
+        break
+      case 'threadKeepDays':
+        this.showThreadKeepDays(event.days)
+        // Sent once the computer deleted threads, the choice the same or not: list them again.
+        this.olderThreads.reset()
+        break
       case 'network':
-        this.network = event.network
+        this.setNetwork(event.network)
+        break
+      case 'agentSetups':
+        if (this.applyAgentSetups(event.setups)) this.setupFinished()
         break
       case 'call': {
         const { cue } = event
@@ -291,6 +383,10 @@ export class BotSync extends BotMirror {
       }
       case 'resync':
         this.restartEvents()
+        if (this.hello?.workflows === true) void this.loadWorkflowSummaries()
+        break
+      case 'workflow':
+        this.ingestWorkflow(event)
         break
       case 'undecodable':
         // Never skip past data we couldn't read: rewind once and fetch everything again.
@@ -321,7 +417,128 @@ export class BotSync extends BotMirror {
     this.historyComplete = new Set()
     this.floors = new Map()
     this.screen = null
+    this.refetched = null
     this.saveCache()
+  }
+
+  /** Fetches everything again from rev 0, underneath what's shown: the chats keep their entries until the catch-up has all arrived (`finishRefetch`). */
+  private refetchAll() {
+    this.rev = 0
+    this.refetched = new Set()
+    this.historyComplete = new Set()
+    this.resetWorkflowMirror()
+  }
+
+  /** Reconnects have no live-workflow replay: refresh the summary plus the open detail and run. */
+  private async reloadWorkflowMirror() {
+    await this.loadWorkflowSummaries()
+    const session = this.workflowSession
+    if (!session) return
+    if (!session.dirty) void this.pullWorkflowDetail(session.id)
+    if (session.runId) void this.pullWorkflowRun(session.runId)
+    else if (session.followLive) {
+      const client = this.live
+      if (!client) return
+      try {
+        const { runs } = await workflowRuns(client, session.id, 1)
+        const open = runs.find((run) => run.status === 'running' || run.status === 'approval' || run.status === 'stopping')
+        if (open) void this.pullWorkflowRun(open.id)
+      } catch (error) {
+        this.reportWorkflowFailure(error)
+      }
+    }
+  }
+
+  private async loadWorkflowSummaries() {
+    const client = this.live
+    if (!client || this.hello?.workflows !== true || this.workflowMethodMissing) return
+    try {
+      const { workflows } = await listWorkflows(client)
+      if (this.retired || this.hello?.workflows !== true) return
+      this.workflows = workflows
+      this.changed()
+    } catch (error) {
+      this.reportWorkflowFailure(error)
+    }
+  }
+
+  private ingestWorkflow(event: Extract<HostEvent, { type: 'workflow' }>) {
+    if (event.change === 'deleted') {
+      this.workflows = this.workflows.filter((item) => item.id !== event.workflowId)
+      if (this.workflowSession?.id === event.workflowId) {
+        this.workflowSession = null
+        this.workflowDetail = null
+        this.workflowRun = null
+        this.workflowDeleted = 'This workflow was deleted'
+      }
+      return
+    }
+    if (event.change === 'enabled' && event.enabled !== undefined) {
+      this.workflows = this.workflows.map((item) => item.id === event.workflowId ? { ...item, enabled: event.enabled! } : item)
+    }
+    void this.loadWorkflowSummaries()
+    if (event.change === 'graph') {
+      const session = this.workflowSession
+      if (session && session.id === event.workflowId && !session.dirty) void this.pullWorkflowDetail(event.workflowId)
+      return
+    }
+    const session = this.workflowSession
+    // A run opened from history is not "live", but it still has to hear that it finished
+    // or that its stop landed. Otherwise the canvas stays on the snapshot from when it was opened.
+    if (session && session.id === event.workflowId && event.runId && (session.followLive || session.runId === event.runId)) {
+      void this.pullWorkflowRun(event.runId)
+    }
+    if (session && session.id === event.workflowId && !event.runId && event.stepId) void this.pullWorkflowSoloStep(event.workflowId, event.stepId)
+  }
+
+  private async pullWorkflowSoloStep(workflowId: string, stepId: string) {
+    const client = this.live
+    if (!client || this.workflowStepMissing) return
+    try {
+      const { step } = await fetchWorkflowStep(client, stepId)
+      if (this.retired || this.workflowSession?.id !== workflowId) return
+      this.workflowSoloStep = step
+      this.changed()
+    } catch (error) {
+      // Not reportWorkflowFailure's "unknown method": that would hide workflows a host from before `workflowStep` runs.
+      if (error instanceof HostError && error.message === 'unknown method') this.workflowStepMissing = true
+      else this.reportWorkflowFailure(error)
+    }
+  }
+
+  private async pullWorkflowDetail(id: string) {
+    const client = this.live
+    if (!client) return
+    try {
+      const { workflow } = await fetchWorkflow(client, id, false)
+      const session = this.workflowSession
+      if (this.retired || !session || session.id !== id || session.dirty) return
+      this.workflowDetail = workflow
+      this.workflowDetailToken += 1
+      this.changed()
+    } catch (error) {
+      this.reportWorkflowFailure(error)
+    }
+  }
+
+  private async pullWorkflowRun(runId: string) {
+    const client = this.live
+    if (!client) return
+    const token = ++this.workflowRunToken
+    try {
+      const { run } = await fetchWorkflowRun(client, runId)
+      if (token !== this.workflowRunToken || this.retired) return
+      const session = this.workflowSession
+      if (!session) return
+      const watching = session.followLive || session.runId === runId
+      if (!watching) return
+      if (session.followLive && session.runId && session.runId !== runId) return
+      this.workflowRun = run
+      if (session.runId !== runId) this.workflowSession = { ...session, runId }
+      this.changed()
+    } catch (error) {
+      this.reportWorkflowFailure(error)
+    }
   }
 
   /**
@@ -329,10 +546,16 @@ export class BotSync extends BotMirror {
    * main-chat ones held now go too: an older one kept would hide the gap from `loadOlder`, which pages
    * from the oldest one held. Messages still sending stay.
    */
-  private refetchAll() {
-    this.rev = 0
-    this.entries = keptEntries(this.entries, (e) => e.id.startsWith('local-'))
-    this.historyComplete = new Set()
+  /**
+   * The catch-up from rev 0 brought only each chat's newest entries and never says one is gone, so the held
+   * ones it didn't bring go: an older one kept would hide the gap from `loadOlder`, which pages from the
+   * oldest one held. Messages still sending stay.
+   */
+  private finishRefetch() {
+    const kept = this.refetched
+    if (!kept) return
+    this.refetched = null
+    this.entries = keptEntries(this.entries, (e) => e.id.startsWith('local-') || kept.has(e.id))
   }
 
   private isBelowFloor(e: Entry) {
@@ -347,13 +570,14 @@ export class BotSync extends BotMirror {
   // MARK: link
 
   protected get live(): HostClient | null {
-    return this.connection.kind === 'online' && !this.heldDrop && !this.retired ? this.client : null
+    return this.connection.kind === 'online' && !this.heldDrop && !this.retired && !this.paused ? this.client : null
   }
 
   /** The client once the link is up. A reconnect in progress is waited out (headers show it). */
   async ready(deadline = Date.now() + ACTION_PATIENCE): Promise<HostClient> {
     let counted = false
     let retried = false
+    this.resume()
     try {
       while (!this.retired) {
         if (this.live) return this.live
@@ -371,6 +595,14 @@ export class BotSync extends BotMirror {
           case 'unpaired':
             throw HostError.unreachable()
           case 'computerOffline':
+            // On its way: waited for, as a reconnect is.
+            if (this.isWaking) break
+            // A cloud computer asleep wakes when this device connects: reconnect once and wait for it.
+            if (this.cloudHosting && !retried) {
+              retried = true
+              this.restartStream()
+              break
+            }
             throw new HostError(0, trNow('Your computer is offline.'))
           case 'unauthorized':
             throw new HostError(401, this.connection.message)
@@ -383,7 +615,7 @@ export class BotSync extends BotMirror {
         }
         await sleep(100)
       }
-      throw HostError.unreachable()
+      throw this.isWaking ? new HostError(0, trNow('Still waking the computer: try again in a moment.')) : HostError.unreachable()
     } finally {
       if (counted) {
         this.waiting--
@@ -417,7 +649,8 @@ export class BotSync extends BotMirror {
     })
   }
 
-  /** Views register while visible. Multiple windows may read the same conversation. */
+  /** Views register while visible, a chat by its bot's id and a thread by its thread's. Multiple windows may read the
+   * same conversation. */
   setReading(token: string, botId: string, active: boolean) {
     if (active) {
       this.readingViews.set(token, botId)
@@ -427,13 +660,19 @@ export class BotSync extends BotMirror {
     }
   }
 
+  /** A chat of `botId`'s (or the thread `botId`) is on screen in a focused window. */
+  private isReading(botId: string) {
+    return [...this.readingViews.values()].includes(botId)
+  }
+
   private acknowledgeVisible(botId: string, entry?: Entry) {
     if (this.connection.kind !== 'online') return
-    if (![...this.readingViews.values()].includes(botId) || (entry && !isChat(entry))) return
+    if (!this.isReading(botId) || (entry && !isChat(entry))) return
     this.markRead(botId)
   }
 
   markRead(botId: string) {
+    this.seeThread(botId)
     void (async () => {
       if (!this.live) await sleep(INITIAL_GRACE)
       const client = this.live
@@ -444,6 +683,17 @@ export class BotSync extends BotMirror {
         // The visible scope is acknowledged again when the link recovers.
       }
     })()
+  }
+
+  /** The thread `thread` was seen: its row's white or coral dot goes before the host says so (amber stays until
+   * answered). Nothing for a chat's id. */
+  private seeThread(thread: string) {
+    for (const bot of this.bots.values()) {
+      if (!bot.work.some((t) => t.thread === thread && clearsOnOpen(t.dot))) continue
+      const work = bot.work.map((t) => (t.thread === thread && clearsOnOpen(t.dot) ? { ...t, dot: null } : t))
+      this.bots.set(bot.id, { ...bot, work })
+      this.changed()
+    }
   }
 
 }

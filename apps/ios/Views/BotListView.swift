@@ -14,6 +14,13 @@ struct BotListView: View {
     @State private var editing: EditTarget?
     @State private var editingGroup: GroupTarget?
     @State private var confirmDelete: RosterItem?
+    /// The search field is open, and what it finds bots by.
+    @State private var searching = false
+    @State private var query = ""
+    /// A bot whose agent starts over with a fresh context, once confirmed.
+    @State private var confirmNewSession: RosterItem?
+    /// Bumped when a pin changes, so the rows reread this phone's list.
+    @State private var pinRevision = 0
     /// What the section name dialog names while it's open.
     @State private var naming: SectionNaming?
     /// The row that's lifted (a `RosterLine` id): a bot to drag or for its menu, or a computer's heading.
@@ -28,6 +35,9 @@ struct BotListView: View {
     @AppStorage("collapsedRosterSections") private var collapsedRosterSections = ""
 
     @AppStorage("rosterSectionOrder") private var sectionOrderData = Data()
+    /// The filter menu's layout: a heading per computer, and each computer's bots by status.
+    @AppStorage(ListLayout.botsByComputer) private var byComputer = true
+    @AppStorage(ListLayout.botsByStatus) private var byStatus = false
     @AppStorage(AgentLogos.storageKey) private var agentLogos = true
     private var sectionOrder: RosterSectionOrder {
         get { RosterSectionOrder(data: sectionOrderData) }
@@ -82,8 +92,21 @@ struct BotListView: View {
         accounts.computers.filter { shownIDs.contains($0.id) }.compactMap { accounts.store(for: $0.id) }
     }
 
-    /// One computer shows a flat list; more get a heading each.
-    private var grouped: Bool { shownStores.count > 1 }
+    /// One computer shows a flat list; more get a heading each, unless the list is asked for as one.
+    /// The shown computers that move a bot with a new message to the top when asked: the computer keeps that
+    /// choice, so it reaches every device, unlike the two layout options before it.
+    private var ordering: [BotStore] {
+        shownStores.filter { $0.connection == .online && $0.hello?.autoOrder != nil }
+    }
+
+    private var byActivity: Binding<Bool> {
+        Binding(get: { ordering.allSatisfy(\.autoOrder) }, set: { on in
+            Analytics.shared.capture(.listLayoutChanged(.bots, option: .activity, on: on))
+            withAnimation(Motion.reduced(Motion.layout, reduceMotion)) { for store in ordering { store.setAutoOrder(on) } }
+        })
+    }
+
+    private var grouped: Bool { shownStores.count > 1 && byComputer }
 
     /// Moves a computer one place up (-1) or down (+1) among the shown ones.
     private func move(_ id: ComputerID, _ offset: Int) {
@@ -106,7 +129,14 @@ struct BotListView: View {
     /// The roster's rows: each shown computer's heading (with several computers), in the order
     /// they were dragged into, followed by its bots and sections unless it's folded away.
     private var lines: [RosterLine] {
-        shownStores.flatMap { store -> [RosterLine] in
+        let query = query.trimmingCharacters(in: .whitespaces)
+        if !query.isEmpty {
+            // Search: the matching bots of every shown computer, flat, folded ones included.
+            return shownStores.flatMap { store in
+                accounts.onScreen(store.computer.id, order: sectionOrder, matching: query).map { RosterLine.bot($0, store) }
+            }
+        }
+        return shownStores.flatMap { store -> [RosterLine] in
             let id = store.computer.id
             let rows = grouped && collapsedIDs.contains(id) ? [] : sectionLines(store)
             return grouped ? [.computer(id, store)] + rows : rows
@@ -117,8 +147,14 @@ struct BotListView: View {
     /// folded), then the bots in no section (under the "Bots" label when there are sections).
     private func sectionLines(_ store: BotStore) -> [RosterLine] {
         let id = store.computer.id
-        let items = accounts.roster.filter { $0.ref.computerId == id }
-        return RosterSection.lines(items, folded: foldedSections, order: sectionOrder.saved(on: id)) { $0.bot }.map { line -> RosterLine in
+        let _ = pinRevision
+        let roster = accounts.roster.filter { $0.ref.computerId == id }
+        let items = byStatus ? RosterSection.byStatus(roster) { $0.bot } : roster
+        let pins = PinnedWorkflows.ids(id).compactMap { workflowId -> RosterLine? in
+            guard store.workflows.contains(where: { $0.id == workflowId }) else { return nil }
+            return .workflow(workflowId, id, store)
+        }
+        return pins + RosterSection.lines(items, folded: foldedSections, order: sectionOrder.saved(on: id)) { $0.bot }.map { line -> RosterLine in
             switch line {
             case let .header(section): .section(section, id, store)
             case .label: .label(id)
@@ -165,6 +201,12 @@ struct BotListView: View {
                         // row stays, empty: taking it out would move the lifted heading's place in
                         // the list, and the system then drops the drag.
                         if movingComputer || movingSection == item.ref.computerId { Color.clear.frame(height: 0) } else { row(item, store: store) }
+                    case let .workflow(id, computerId, store):
+                        if movingComputer || movingSection == computerId {
+                            Color.clear.frame(height: 0)
+                        } else {
+                            workflowRow(id, store: store).moveDisabled(true)
+                        }
                     }
                 }
                 .onMove(perform: moveLines)
@@ -174,31 +216,17 @@ struct BotListView: View {
             .listRowBackground(Color.clear)
         }
         .listStyle(.plain)
+        // A plain List's top edge is the hard one (an opaque bar over a hairline): soft, like the chat's.
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 0)
         .background(Palette.background)
         .navigationTitle(L10n.tr("Bots"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                AccountSwitcherButton()
-            }
-            ToolbarItem(placement: .principal) {
-                ComputerFilterHeader(accounts: accounts, hidden: $hiddenComputers) { app.showComputers = true }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                // A native menu: the bar hosts toolbar buttons outside SwiftUI's layout,
-                // so an anchored Codync menu can't find where the button is.
-                Menu(L10n.tr("New"), systemImage: "plus") {
-                    Button(L10n.tr("New bot"), systemImage: "plus", action: newBot)
-                    Button(L10n.tr("New group chat"), systemImage: "person.2", action: newGroup)
-                        .disabled(onlineStores.isEmpty)
-                }
-                // A computer that needs an update can't take a new bot.
-                .disabled(availableStores.isEmpty)
-            }
-        }
+        .navigationSubtitle(accounts.connectionSummary(hidden: hiddenComputers))
+        .toolbar { bar }
+        .modifier(ListSearch(searching: $searching, query: $query, prompt: "Search bots"))
         .refreshable {
             for computer in accounts.computers { accounts.store(for: computer.id)?.restartStream() }
             await accounts.refreshCloud()
@@ -249,7 +277,59 @@ struct BotListView: View {
                 if let item { accounts.store(for: item.ref.computerId)?.delete(item.bot) }
             }]
         }
+        .codyncDialog("Start a new session?",
+                      isPresented: Binding(get: { confirmNewSession != nil }, set: { if !$0 { confirmNewSession = nil } }),
+                      message: "The conversation stays here, but the agent starts with a fresh context.") {
+            let item = confirmNewSession
+            return [DialogAction("New session") {
+                if let item { accounts.store(for: item.ref.computerId)?.newSession(item.bot.id) }
+            }]
+        }
         .sectionNameDialog($naming)
+        .onAppear { pinRevision += 1 }
+    }
+
+    private func workflowRow(_ id: String, store: BotStore) -> some View {
+        let workflow = store.workflows.first { $0.id == id }
+        return Button {
+            app.showWorkflows(on: store.computer.id, workflowId: id)
+        } label: {
+            if let workflow {
+                WorkflowSummaryLine(workflow: workflow)
+            }
+        }
+        .buttonStyle(.plain)
+        .contextActions {
+            [MenuItem("Unpin", icon: "pin.slash") {
+                PinnedWorkflows.remove(id, computer: store.computer.id)
+                pinRevision += 1
+            }]
+        }
+    }
+
+    /// The list's header, as the desktop's: the account; then the computers to show, Search and New.
+    @ToolbarContentBuilder private var bar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            AccountSwitcherButton()
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            ComputerFilterHeader(accounts: accounts, hidden: $hiddenComputers, manage: { app.showComputers = true }) {
+                ListLayout.option("Group by computer", ListLayout.tracked($byComputer, .bots, .computer, reduceMotion: reduceMotion))
+                ListLayout.option("Sort by status", ListLayout.tracked($byStatus, .bots, .status, reduceMotion: reduceMotion))
+                if !ordering.isEmpty { ListLayout.option("Sort by last active", byActivity) }
+            }
+            Button(L10n.tr("Search"), systemImage: "magnifyingglass") { searching = true }
+            // A native menu: the bar hosts toolbar buttons outside SwiftUI's layout,
+            // so an anchored Codync menu can't find where the button is.
+            // swiftlint:disable:next bare_menu
+            Menu(L10n.tr("New"), systemImage: "plus") {
+                Button(L10n.tr("New bot"), systemImage: "plus", action: newBot)
+                Button(L10n.tr("New group chat"), systemImage: "person.2", action: newGroup)
+                    .disabled(onlineStores.isEmpty)
+            }
+            // A computer that needs an update can't take a new bot.
+            .disabled(availableStores.isEmpty)
+        }
     }
 
     /// A row the system's reordering dropped. A heading moves its computer and its bots (an order
@@ -268,6 +348,8 @@ struct BotListView: View {
             withAnimation(Motion.reduced(Motion.layout, reduceMotion)) { accounts.move(id, to: old[to]) }
         case let .bot(item, store):
             store.drop(item.bot.id, in: after.compactMap { $0.botId(on: item.ref.computerId) })
+        case .workflow:
+            break
         case .section, .label:
             guard let computer = before[from].sectionComputer else { return }
             let names = after.compactMap { $0.sectionName(on: computer) }
@@ -287,16 +369,27 @@ struct BotListView: View {
     /// bots: while it's lifted (`folded`), every computer's bots fold into their headings.
     private func computerHeading(_ store: BotStore, roster: [RosterItem], folded: Bool) -> some View {
         let id = store.computer.id
+        let fold = { headingTapped(.fold) { toggleCollapsed(id) } }
+        let bots = roster.filter { $0.ref.computerId == id }
         return VStack(spacing: 0) {
             // Not synced while it needs an update: "No bots yet" wouldn't be true.
-            ComputerSection(store: store, empty: store.mismatch == nil && !roster.contains { $0.ref.computerId == id },
-                            collapsed: folded || collapsedIDs.contains(id), toggle: { toggleCollapsed(id) }, move: move,
-                            extensions: store.connection == .online && store.mismatch == nil ? { app.marketplace = id } : nil)
+            ComputerSection(store: store, empty: store.mismatch == nil && bots.isEmpty,
+                            collapsed: folded || collapsedIDs.contains(id), dot: bots.highestDot(\.bot.dot), toggle: fold, move: move,
+                            extensions: store.connection == .online && store.mismatch == nil
+                                ? { headingTapped(.extensions) { app.marketplace = id } } : nil,
+                            workflows: store.connection == .online && store.hello?.workflows == true
+                                ? { headingTapped(.workflows) { app.showWorkflows(on: id) } } : nil)
                 .contentShape(Rectangle())
-                .onTapGesture { toggleCollapsed(id) }
+                .onTapGesture(perform: fold)
             updateCard(store)
         }
         .itemProvider { lift(.computer(id, store)) }
+    }
+
+    /// Reports which of a computer's heading's spots took a tap (`computer_heading_tapped`), then does it.
+    private func headingTapped(_ target: AnalyticsEvent.ComputerHeadingTarget, _ action: () -> Void) {
+        Analytics.shared.capture(.computerHeadingTapped(target))
+        action()
     }
 
     /// A section's heading: tap folds its bots away (on this device); touch and hold to rename or
@@ -353,9 +446,15 @@ struct BotListView: View {
         .padding(.horizontal, -8)
         .itemProvider { lift(line) }
         .accessibilityLabel(accounts.computers.count > 1 ? "\(name), on \(store.hostName)" : name)
+        // The dot, said (Android's `NotificationDot` description).
+        .accessibilityValue(bot.dot.map { L10n.tr($0.label) } ?? "")
+        // Sorted by status, the list doesn't show the order a move would change.
+        .moveDisabled(byStatus)
         .accessibilityActions {
-            Button(L10n.tr("Move up")) { withAnimation(Motion.reduced(Motion.layout, reduceMotion)) { store.move(bot.id, by: -1) } }
-            Button(L10n.tr("Move down")) { withAnimation(Motion.reduced(Motion.layout, reduceMotion)) { store.move(bot.id, by: 1) } }
+            if !byStatus {
+                Button(L10n.tr("Move up")) { withAnimation(Motion.reduced(Motion.layout, reduceMotion)) { store.move(bot.id, by: -1) } }
+                Button(L10n.tr("Move down")) { withAnimation(Motion.reduced(Motion.layout, reduceMotion)) { store.move(bot.id, by: 1) } }
+            }
         }
         .contextActions {
             var items = [MenuItem(bot.pinned ? "Unpin" : "Pin", icon: bot.pinned ? "pin.slash" : "pin") { store.setPinned(bot, !bot.pinned) }]
@@ -367,6 +466,10 @@ struct BotListView: View {
                     : MenuItem("Edit profile", icon: "pencil") { editing = EditTarget(computerId: item.ref.computerId, draft: BotDraft(bot)) },
                 MenuItem("Mark as read", icon: "checkmark.message") { store.markAllRead(bot.id) },
             ]
+            // A group has no agent session of its own.
+            if !bot.isGroup {
+                items.append(MenuItem("New session", icon: "arrow.counterclockwise") { confirmNewSession = item })
+            }
             if !bot.lead && !bot.isGroup && store.supportsLeadChoice {
                 items.append(MenuItem("Make lead agent", icon: "star") { store.setLead(bot) })
             }
@@ -422,4 +525,3 @@ struct BotListView: View {
         creating = NewTarget(kind: .bot, computerId: store.computer.id)
     }
 }
-

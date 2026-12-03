@@ -1,5 +1,6 @@
 //! `codync-host`: runs coding-agent bots over ACP and serves the Codync apps.
 
+mod access;
 mod agent;
 mod analytics;
 mod analytics_cli;
@@ -8,11 +9,15 @@ mod background;
 mod chat;
 mod cloud_cli;
 mod compat;
+mod console;
+mod dev_servers;
 mod environment;
+mod git;
 mod hub;
 mod icons;
 mod import;
 mod import_cli;
+mod keeper;
 mod local_api;
 mod market;
 mod mcp;
@@ -25,14 +30,15 @@ mod routines;
 mod screen;
 mod send_cli;
 mod service;
-mod shell;
 mod store;
 mod tui;
 mod update;
 mod usage;
 mod voice;
+mod watchdog;
+mod workflows;
 
-use agent::backends;
+use codync_agent::{backends, shell};
 use local_api::local_call;
 use remote::identity;
 
@@ -53,6 +59,7 @@ pub trait LockExt<T> {
 }
 
 impl<T> LockExt<T> for Mutex<T> {
+    #[expect(clippy::disallowed_methods, reason = "the one place that locks a std mutex directly")]
     fn locked(&self) -> MutexGuard<'_, T> {
         self.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -84,9 +91,10 @@ enum Sub {
     Serve {
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
-        /// Address to bind. Defaults to all interfaces so the phone can reach it over Tailscale/LAN.
-        #[arg(long, default_value = "0.0.0.0")]
-        bind: String,
+        /// Address to bind for this run. Defaults to the one `install --bind` saved, else all
+        /// interfaces so the phone can reach it over Tailscale/LAN.
+        #[arg(long)]
+        bind: Option<std::net::IpAddr>,
     },
     /// Show a one-time pairing QR code for the Codync iOS app (the host must be running).
     Pair {
@@ -130,6 +138,10 @@ enum Sub {
     Install {
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
+        /// Address the service listens on, kept through updates: `127.0.0.1` (this computer
+        /// and the relay only) or `0.0.0.0` (every interface, the default). Omitted: unchanged.
+        #[arg(long)]
+        bind: Option<std::net::IpAddr>,
     },
     /// Stop and remove the background service.
     Uninstall,
@@ -147,6 +159,9 @@ enum Sub {
         /// Allow a manual update to interrupt active bots (their sessions resume).
         #[arg(long)]
         force: bool,
+        /// Install this release instead of the latest (never one older than the running host).
+        #[arg(long, conflicts_with_all = ["check", "status", "auto"])]
+        target: Option<String>,
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
         #[arg(long)]
@@ -165,11 +180,15 @@ enum Sub {
         port: u16,
     },
     /// Claude Code statusLine command: forwards usage limits to the host, then prints
-    /// the wrapped command's status line (`statusline -- <command>`) or a short default.
+    /// the wrapped command's status line or a short default.
     Statusline {
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
-        #[arg(last = true)]
+        /// The status line command to wrap, as one shell-quoted word (`--command='<command>'`).
+        #[arg(long)]
+        command: Option<String>,
+        /// An older wrap's words (`-- <command>`), until the next install or host start rewrites it.
+        #[arg(last = true, hide = true)]
         wrapped: Vec<String>,
     },
     /// Rotate the local API token used by this computer's own apps and helpers.
@@ -198,6 +217,16 @@ enum Sub {
     /// Add Codync's own Node.js, for agents that run on it (an agent's setup step).
     #[command(hide = true)]
     Node,
+    /// Keep a Codync Cloud computer's secrets, so its agents can use them but never read them (its own system
+    /// service there).
+    #[command(hide = true)]
+    Keeper,
+    /// One workflow script, outside the host process. The host spawns this itself.
+    #[command(hide = true)]
+    WorkflowScript,
+    /// Hold one agent's stdio so it outlives a host restart (`agent::shim`). The host spawns this itself.
+    #[command(hide = true, name = "agent-shim")]
+    AgentShim { socket: std::path::PathBuf },
     /// Built-in MCP servers that bots are started with (stdio).
     #[command(hide = true)]
     Mcp {
@@ -225,6 +254,13 @@ enum McpServer {
     },
     /// Invite the user to connect services securely.
     Connectors {
+        #[arg(long)]
+        bot: String,
+        #[arg(long, default_value_t = service::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Workflows on this computer, as a script a bot can read and rewrite.
+    Workflows {
         #[arg(long)]
         bot: String,
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
@@ -265,15 +301,18 @@ enum McpServer {
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
     },
-    /// For a Claude Code, Codex or other agent session on this computer that isn't a Codync bot:
-    /// list the user's bots (here and on their other computers), message one, read its reply.
-    /// Add it to the agent, for example `claude mcp add codync -- codync-host mcp network --name "Claude Code"`.
+    /// For a Claude Code, Codex or other coding agent's session on this computer that isn't a Codync
+    /// bot: each session gets its own Network address and mailbox, lists the user's bots and the
+    /// other sessions (here and on their other computers), messages them and reads its mail.
+    /// It also starts and follows threads on this computer's agents, at the level the user gave.
+    /// `codync-host network setup` adds it to the agents installed here.
     Network {
-        /// How the bots' chats show this agent.
-        #[arg(long, default_value = "Agent")]
-        name: String,
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
+        /// An outside app's token from Codync's settings (MCP access): its level, bots and folders
+        /// apply; without one, the computer's level for its own sessions does.
+        #[arg(long, env = "CODYNC_MCP_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
     /// Tools of the apps connected through Composio.
     Composio {
@@ -344,9 +383,10 @@ fn write_token_file(token: &str) -> Result<()> {
 async fn main() -> Result<()> {
     // Every TLS connection (the relay, HTTPS) uses aws-lc-rs, also in builds that have ring too.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    agent::init_runtime();
     let cli = Cli::parse();
-    match cli.cmd.unwrap_or(Sub::Serve { port: service::DEFAULT_PORT, bind: "0.0.0.0".into() }) {
-        Sub::Serve { port, bind } => serve(&bind, port).await,
+    match cli.cmd.unwrap_or(Sub::Serve { port: service::DEFAULT_PORT, bind: None }) {
+        Sub::Serve { port, bind } => serve(bind, port).await,
         Sub::Pair { port, json } => pair_cli::pair(port, json).await,
         Sub::Info { port, json } => info(port, json).await,
         Sub::Send(args) => send_cli::run(args).await,
@@ -376,15 +416,13 @@ async fn main() -> Result<()> {
         Sub::Cloud(args) => cloud_cli::run(args).await,
         Sub::Analytics(args) => analytics_cli::run(args).await,
         Sub::Network(args) => network_cli::run(args).await,
-        Sub::Install { port } => {
+        Sub::Install { port, bind } => {
             open_store()?;
-            // Windows: the shell Claude Code runs status lines in varies (Git Bash, PowerShell), so
-            // the line stays the user's; usage still comes from `claude -p /usage` and ACP.
-            if cfg!(unix)
-                && environment::Environment::current() == environment::Environment::Main
-                && let Some(home) = dirs::home_dir()
-            {
-                match service::ensure_statusline(&home.join(".claude/settings.json")) {
+            if let Some(addr) = bind {
+                service::bind::save(addr)?;
+            }
+            if let Some(settings) = statusline_settings() {
+                match service::ensure_statusline(&settings) {
                     Ok(true) => println!(
                         "Claude Code's status line now also reports usage limits to Codync (your own status line still shows)."
                     ),
@@ -403,7 +441,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Sub::Update { check, status, auto, force, port, json, worker } => {
+        Sub::Update { check, status, auto, force, target, port, json, worker } => {
             let status = if let Some(auto) = auto {
                 update::set_automatic(auto == "on")?
             } else if status {
@@ -411,10 +449,10 @@ async fn main() -> Result<()> {
             } else if check {
                 update::check().await?
             } else if !worker && service::installed() {
-                tokio::task::spawn_blocking(move || update::spawn_worker(port, force)).await??;
+                tokio::task::spawn_blocking(move || update::spawn_worker(port, force, target.as_deref())).await??;
                 update::status()?
             } else {
-                update::apply(port, force, worker).await?
+                update::apply(port, force, worker, target.as_deref()).await?
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
@@ -441,6 +479,8 @@ async fn main() -> Result<()> {
         }
         Sub::Uninstall => {
             service::uninstall();
+            // The service stopped leaves a running turn to its agent's shim: nothing comes back for it.
+            agent::shim::stop_all().await;
             if environment::Environment::current() == environment::Environment::Main
                 && let Some(home) = dirs::home_dir()
                 && let Err(e) = service::restore_statusline(&home.join(".claude/settings.json"))
@@ -457,17 +497,19 @@ async fn main() -> Result<()> {
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
+            let bind = service::bind::load().map_or_else(|e| format!("{e:#}"), |addr| addr.to_string());
             println!(
-                "installed: {}\nrunning:   {running}\nport:      {port}\ndata:      {}",
+                "installed: {}\nrunning:   {running}\nport:      {port}\nbind:      {bind}\ndata:      {}",
                 service::installed(),
                 service::data_dir().display()
             );
             Ok(())
         }
-        Sub::Node => agent::node::add().await,
-        Sub::Npm { args } => std::process::exit(agent::node::npm(&args).await?),
-        Sub::Statusline { port, wrapped } => {
-            statusline(port, wrapped.join(" ")).await;
+        Sub::Node => codync_agent::node::add().await,
+        Sub::Keeper => keeper::run().await,
+        Sub::Npm { args } => std::process::exit(codync_agent::node::npm(&args).await?),
+        Sub::Statusline { port, command, wrapped } => {
+            statusline(port, command.unwrap_or_else(|| wrapped.join(" "))).await;
             Ok(())
         }
         Sub::ResetToken => {
@@ -476,22 +518,23 @@ async fn main() -> Result<()> {
             println!("Token rotated. Restart the host so local helpers pick it up.");
             Ok(())
         }
+        Sub::WorkflowScript => workflows::script_worker(),
         Sub::Mcp { server: McpServer::Connectors { bot, port } } => {
             mcp::serve(bot, port, mcp::Server::Connectors).await
         }
         Sub::Mcp { server: McpServer::Computer { bot, port } } => mcp::serve(bot, port, mcp::Server::Computer).await,
         Sub::Mcp { server: McpServer::Routines { bot, port } } => mcp::serve(bot, port, mcp::Server::Routines).await,
+        Sub::Mcp { server: McpServer::Workflows { bot, port } } => mcp::serve(bot, port, mcp::Server::Workflows).await,
         Sub::Mcp { server: McpServer::Chat { bot, port } } => mcp::serve(bot, port, mcp::Server::Chat).await,
         Sub::Mcp { server: McpServer::Team { bot, port } } => mcp::serve(bot, port, mcp::Server::Team).await,
         Sub::Mcp { server: McpServer::Manage { bot, port } } => mcp::serve(bot, port, mcp::Server::Manage).await,
         Sub::Mcp { server: McpServer::Memory { bot, port } } => mcp::serve(bot, port, mcp::Server::Memory).await,
         Sub::Mcp { server: McpServer::Composio { bot, port } } => mcp::serve(bot, port, mcp::Server::Composio).await,
-        Sub::Mcp { server: McpServer::Network { name, port } } => mcp::serve(name, port, mcp::Server::Network).await,
+        Sub::Mcp { server: McpServer::Network { port, token } } => mcp::serve_network(port, token).await,
         Sub::Mcp { server: McpServer::Local { connector, port } } => mcp::serve_local(connector, port).await,
         Sub::Mcp { server: McpServer::Remote { connector, port } } => mcp::serve_remote(connector, port).await,
-        Sub::Tui { url, token, port } => {
-            tui::run(url.unwrap_or_else(|| format!("http://127.0.0.1:{port}")), token).await
-        }
+        Sub::Tui { url, token, port } => tui::run(url, port, token).await,
+        Sub::AgentShim { socket } => codync_agent::shim::serve(socket).await,
     }
 }
 
@@ -506,30 +549,50 @@ fn cap_log() {
     }
 }
 
-async fn serve(bind: &str, port: u16) -> Result<()> {
+async fn serve(bind: Option<std::net::IpAddr>, port: u16) -> Result<()> {
     let _instance_lock = tokio::task::spawn_blocking(service::lock_host).await??;
     tokio::task::spawn_blocking(service::capture_binary_identity).await??;
+    let bind = match bind {
+        Some(addr) => addr,
+        None => tokio::task::spawn_blocking(service::bind::load).await??,
+    };
     let listener =
         tokio::net::TcpListener::bind((bind, port)).await.with_context(|| format!("binding {bind}:{port}"))?;
     cap_log();
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "codync_host=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "codync_host=info,codync_agent=info".into()),
         )
         // A failed log write would be reported with `eprintln!`, which panics when stderr is gone
         // too (a closed terminal, a full disk): a log line must never take a task down.
         .log_internal_errors(false)
         .init();
+    // An update swaps the binary without `install`: bring a status line we wrap to the current form.
+    if let Some(settings) = statusline_settings()
+        && let Err(e) = tokio::task::spawn_blocking(move || service::refresh_statusline(&settings)).await?
+    {
+        tracing::warn!(error = format!("{e:#}"), "couldn't refresh Claude Code's status line");
+    }
     let (store, host_id, token) = open_store()?;
     write_token_file(&token)?;
     let identity = identity::Identity::load_or_create(&service::data_dir())?;
     tokio::task::spawn_blocking(backends::hydrate_path).await?;
+    // Looked up now, so the first client already reads the real answer.
+    git::installed();
     let hub = hub::Hub::new(store, host_id, identity, token, port);
+    agent::shim::enable(&hub);
+    // Before any actor starts, as each takes its own.
+    hub.adoptions.restore(&hub).await;
     hub.start()?;
     network::start(&hub).await;
-    analytics::host_started(&hub, service::started_by_service());
+    analytics::host_started(&hub, service::started_by_service(), bind.is_loopback());
+    if watchdog::restarted(&service::data_dir()) {
+        analytics::capture(&hub, analytics::Event::HostRestartedStuck, serde_json::Map::new());
+    }
+    watchdog::start(&hub, service::data_dir(), service::started_by_service());
     let agent_checks = background::start(&hub);
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), bind, port, "codync-host listening");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), %bind, port, "codync-host listening");
     // Peer addresses: some settings may only be changed from this computer.
     let app = api::router(hub.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     // SSE/WebSocket clients can stay connected forever. Stop agents immediately
@@ -542,8 +605,8 @@ async fn serve(bind: &str, port: u16) -> Result<()> {
     }
     hub.shutdown().await;
     background::stop_agent_checks(agent_checks).await;
-    agent::acp::stop_all().await;
-    analytics::flush_before_exit(&hub).await;
+    codync_agent::acp::stop_all().await;
+    analytics::flush_now(&hub).await;
     tracing::info!("codync-host stopped");
     // A keychain read may still wait on an unlock prompt; dropping the runtime would wait for it.
     std::process::exit(0)
@@ -613,14 +676,28 @@ async fn info(port: u16, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Claude Code's settings, when its status line reports usage to this host: production on Unix.
+/// Windows: the shell Claude Code runs status lines in varies (Git Bash, PowerShell), so the
+/// line stays the user's; usage still comes from `claude -p /usage` and ACP.
+fn statusline_settings() -> Option<std::path::PathBuf> {
+    (cfg!(unix) && environment::Environment::current() == environment::Environment::Main)
+        .then(dirs::home_dir)
+        .flatten()
+        .map(|home| home.join(".claude/settings.json"))
+}
+
 /// Never blocks Claude Code: 1 s budget, all errors ignored.
 async fn statusline(port: u16, wrapped: String) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    // A session on a login profile says which, so its limits land on that profile's row.
+    let profile = std::env::var(agent::login_profiles::PROFILE_VAR).ok();
+    // Its id is a UUID: anything else isn't one of ours.
+    let from = profile.filter(|id| uuid::Uuid::parse_str(id).is_ok()).map(|id| format!("?loginProfile={id}"));
     if let Ok(token) = std::fs::read_to_string(service::data_dir().join("token")) {
         let _ = http()
-            .post(format!("http://127.0.0.1:{port}/ingest/statusline"))
+            .post(format!("http://127.0.0.1:{port}/ingest/statusline{}", from.unwrap_or_default()))
             .bearer_auth(token.trim())
             .json(&v)
             .timeout(Duration::from_secs(1))

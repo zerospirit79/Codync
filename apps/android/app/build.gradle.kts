@@ -7,6 +7,14 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.google.services) apply false
+    alias(libs.plugins.detekt)
+}
+
+// The screens' UI rules from CLAUDE.md as checks (config/detekt.yml).
+detekt {
+    config.setFrom(rootProject.file("config/detekt.yml"))
+    buildUponDefaultConfig = false
+    source.setFrom("src/main/kotlin")
 }
 
 // Private deployments opt in as one tuple; never silently mix account providers.
@@ -142,6 +150,7 @@ android {
     buildFeatures.buildConfig = true
     buildFeatures.resValues = true
     sourceSets.getByName("main").assets.srcDir(rootProject.file("../ios/Kit/Sources/CodyncKit/Resources/Languages"))
+    sourceSets.getByName("main").assets.srcDir(rootProject.file("../ios/Kit/Sources/CodyncUI/Resources/Announcements"))
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("../../docs/reference/fixtures"))
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
@@ -174,8 +183,9 @@ dependencies {
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
     implementation(libs.work)
-    // What Google Play has for this app (the update notice).
+    // What Google Play has for this app (the update notice) and its in-app review window.
     implementation(libs.play.app.update)
+    implementation(libs.play.review)
     implementation(libs.glance)
     // Remote screen video and OpenAI Realtime voice, as the iPhone app's WebRTC.
     implementation(libs.webrtc)
@@ -201,4 +211,5 @@ dependencies {
     androidTestImplementation(libs.compose.test)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.junit)
+    androidTestImplementation(libs.mockwebserver.app)
 }

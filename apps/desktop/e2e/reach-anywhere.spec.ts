@@ -1,11 +1,11 @@
 import { test, expect, type Page } from '@playwright/test'
 import type { CloudStatus } from '../src/shared/models.ts'
-import { api, attach, openGeneralSettings } from './sandbox.ts'
+import { api, attach, openPage } from './sandbox.ts'
 
 const status = (page: Page) => api<CloudStatus>(page, 'cloudStatus', {})
 const owner = async (page: Page) => (await status(page)).owner?.userId ?? null
 
-/** As on an identity this app never saw in an account: only `keptOut` can stop `mayAutoClaim` then. */
+/** As on an identity this app never saw in an account: only `keptOut` can stop `mayOfferJoin` then. */
 const forgetClaims = (page: Page) =>
   page.evaluate(() => {
     for (const key of Object.keys(localStorage)) {
@@ -15,8 +15,7 @@ const forgetClaims = (page: Page) =>
 
 async function openComputers(page: Page) {
   await page.reload()
-  await openGeneralSettings(page)
-  await page.getByRole('dialog').getByRole('button', { name: 'Computers', exact: true }).click()
+  await openPage(page, 'Computers')
 }
 
 test('turning on Reach from anywhere asks to add a computer in no account first', async () => {
@@ -60,14 +59,17 @@ test('turning on Reach from anywhere asks to add a computer in no account first'
     await page.waitForTimeout(5_000)
     expect(await owner(page)).toBeNull()
 
-    // A saved private relay never asks: it has no accounts, though off the status names no relay.
+    // A saved private relay never asks: it has no accounts, though off the status names no relay. Not on a local cloud
+    // (plain http, loopback only: a sandbox's own, named by `CODYNC_CLOUD_URL`), which a saved address never overrides.
     await api(page, 'setCloudUrl', { url: 'https://relay.example.com' })
-    await reach.click()
-    await expect(dialog).toHaveCount(0)
-    await expect(reach).toHaveAttribute('aria-checked', 'false')
-    await expect.poll(async () => (await status(page)).relay, { timeout: 30_000 }).toBe('codync')
-    await turnedOnWithoutAsking()
-    expect((await status(page)).relay).toBe('private')
+    if (!on.url?.startsWith('http://')) {
+      await reach.click()
+      await expect(dialog).toHaveCount(0)
+      await expect(reach).toHaveAttribute('aria-checked', 'false')
+      await expect.poll(async () => (await status(page)).relay, { timeout: 30_000 }).toBe('codync')
+      await turnedOnWithoutAsking()
+      expect((await status(page)).relay).toBe('private')
+    }
     await api(page, 'setCloudUrl', { url: null })
 
     // Add to account turns it on and adds it.

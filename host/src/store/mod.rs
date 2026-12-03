@@ -5,6 +5,7 @@
 //! microseconds, so async callers use them directly; the one bulk read (a fresh
 //! client's catch-up) is capped per bot, and the history search runs through `spawn_blocking`.
 
+mod archive;
 mod bots;
 mod devices;
 mod entries;
@@ -13,11 +14,16 @@ mod model;
 mod schema;
 mod workspaces;
 
-pub use devices::{Device, DeviceSource, Scope};
+pub use archive::Archived;
+pub use bots::Badge;
+pub use devices::{Device, DeviceAccount, DeviceSource, Scope};
+pub use entries::INTERRUPTED;
 pub use model::{
-    AVATAR_COLORS, AVATAR_SHAPES, BotConfig, BotKind, BotRow, Entry, EntryKind, Fallback, Lane, Permission,
-    message_text, run_session_key,
+    AVATAR_COLORS, AVATAR_SHAPES, BotConfig, BotKind, BotRow, DEFAULT_THREADS, Entry, EntryKind, Fallback, Lane,
+    MAX_THREADS, Permission, ROOM_PREFIX, THREAD_PREFIX, WorktreeMode, is_room_id, is_thread_id, message_text,
+    run_session_key,
 };
+pub use schema::SCHEMA;
 
 use crate::LockExt;
 use anyhow::Result;
@@ -75,6 +81,11 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes every row whose value starts with `prefix`; returns how many went.
+    pub fn kv_delete_values(&self, prefix: &str) -> Result<usize> {
+        Ok(self.db.locked().execute("DELETE FROM kv WHERE substr(v, 1, length(?1)) = ?1", [prefix])?)
+    }
+
     /// Keys starting with `prefix`.
     pub fn kv_prefix(&self, prefix: &str) -> Vec<String> {
         let c = self.db.locked();
@@ -82,6 +93,15 @@ impl Store {
             .prepare("SELECT k FROM kv WHERE substr(k, 1, length(?1)) = ?1")
             .and_then(|mut st| st.query_map([prefix], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>());
         logged("kv prefix", rows).unwrap_or_default()
+    }
+
+    /// One immediate transaction. Workflow writes use it so a save replaces the graph in one step.
+    pub(crate) fn with_immediate<T>(&self, body: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut c = self.db.locked();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = body(&tx)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     pub fn current_rev(&self) -> i64 {

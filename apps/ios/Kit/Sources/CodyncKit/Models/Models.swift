@@ -35,6 +35,21 @@ public struct Entry: Codable, Identifiable, Hashable, Sendable {
         self.updatedAt = updatedAt
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        seq = try c.decode(Int64.self, forKey: .seq)
+        botId = try c.decode(String.self, forKey: .botId)
+        rev = try c.decode(Int64.self, forKey: .rev)
+        kind = try c.decode(String.self, forKey: .kind)
+        turn = try c.decode(Int64.self, forKey: .turn)
+        data = try c.decode(EntryData.self, forKey: .data)
+        createdAt = try c.decode(Int64.self, forKey: .createdAt)
+        updatedAt = try c.decode(Int64.self, forKey: .updatedAt)
+        // Hosts before 2.51.0: goes when minHost reaches 2.51.0.
+        if let old = try? c.decode(OldHostWire.EntryRefs.self, forKey: .data) { data.adopt(old) }
+    }
+
     /// Chat-visible (Grok Bot model): user messages, final replies, approval cards, notices. Of memory and context,
     /// only a fresh conversation gets a line: memory lives in the bot's memory settings, a summary keeps the same
     /// conversation going, and a kept handoff changed nothing.
@@ -59,6 +74,16 @@ public struct Entry: Codable, Identifiable, Hashable, Sendable {
         let text = data.text.flatMap { $0.isEmpty ? nil : $0 } ?? names.joined(separator: ", ")
         return ReplyQuote(id: id, author: kind == "user" ? "user" : data.author ?? botId, text: String(text.prefix(500)),
                           artifact: data.artifact?.id)
+    }
+
+    /// The quote of a part the user selected in this message. An empty part, or an artifact card, quotes the whole message.
+    public func replyQuote(part: String) -> ReplyQuote {
+        var quote = replyQuote
+        let part = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !part.isEmpty, quote.artifact == nil else { return quote }
+        quote.text = String(part.prefix(4000))
+        quote.part = true
+        return quote
     }
 
     public var date: Date { Date(milliseconds: createdAt) }
@@ -94,7 +119,24 @@ public struct PlanItem: Codable, Hashable, Sendable {
 
 public struct Usage: Codable, Hashable, Sendable {
     public var providers: [UsageProvider]
-    public init(providers: [UsageProvider] = []) { self.providers = providers }
+    /// The agents the Usage screen can show or hide. Absent from a host older than the chooser.
+    public var services: [UsageService]?
+    public init(providers: [UsageProvider] = [], services: [UsageService]? = nil) {
+        self.providers = providers
+        self.services = services
+    }
+}
+
+/// An agent the Usage screen can show or hide. The host keeps the choice, so every app follows it.
+public struct UsageService: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var shown: Bool
+    /// The agent's ACP registry id, which its logo goes by. Without one, its `id`.
+    public var registry: String? = nil
+
+    /// What a mascot needs of an agent that may have no reading.
+    public var provider: UsageProvider { UsageProvider(id: id, name: name, windows: [], source: "", updatedAt: 0, registry: registry) }
 }
 
 public struct UsageProvider: Codable, Hashable, Sendable, Identifiable {
@@ -103,6 +145,81 @@ public struct UsageProvider: Codable, Hashable, Sendable, Identifiable {
     public var windows: [UsageWindow]
     public var source: String
     public var updatedAt: Int64
+    /// Since when the default login's checks fail, which leaves `windows` from before. Nil while they work.
+    public var failedAt: Int64? = nil
+    /// The agent's ACP registry id, which its logo goes by. Absent from a host that doesn't name it.
+    public var registry: String? = nil
+    /// What the default login is called, when the host knows. Only sent beside `loginProfiles`.
+    public var defaultLoginProfile: String? = nil
+    /// The agent's other logins, each with its own windows. Empty for an agent with one login: `windows` is then all there is.
+    public var loginProfiles: [UsageLoginProfile] = []
+}
+
+public extension UsageProvider {
+    /// In an extension, so the memberwise initializer stays. A host or a saved widget snapshot older than
+    /// login profiles names none.
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        windows = try values.decode([UsageWindow].self, forKey: .windows)
+        source = try values.decode(String.self, forKey: .source)
+        updatedAt = try values.decode(Int64.self, forKey: .updatedAt)
+        failedAt = try values.decodeIfPresent(Int64.self, forKey: .failedAt)
+        registry = try values.decodeIfPresent(String.self, forKey: .registry)
+        defaultLoginProfile = try values.decodeIfPresent(String.self, forKey: .defaultLoginProfile)
+        loginProfiles = try values.decodeIfPresent([UsageLoginProfile].self, forKey: .loginProfiles) ?? []
+    }
+
+    /// The agent's logins, the default one first. A single entry for an agent with one login.
+    var logins: [UsageLogin] {
+        [UsageLogin(id: nil, name: defaultLoginProfile, windows: windows, failedAt: failedAt)]
+            + loginProfiles.map { UsageLogin(id: $0.id, name: $0.name, windows: $0.windows, failedAt: $0.failedAt) }
+    }
+
+    /// The login closest to a plan limit, which is what a compact view shows: the default login when none has a
+    /// limit, or on a tie.
+    var tightestLogin: UsageLogin {
+        let all = logins
+        return all.max { ($0.tightest?.percent ?? -1) < ($1.tightest?.percent ?? -1) } ?? all[0]
+    }
+}
+
+public extension Usage {
+    /// The reading of `agent`'s login `profile` (nil: its default login), and the agent: what a thread on it may still
+    /// use of its plan. Nil when the host shows no reading for that agent.
+    func login(agent: String, profile: String?) -> (provider: UsageProvider, login: UsageLogin)? {
+        guard let provider = providers.first(where: { $0.id == agent || $0.registry == agent }),
+              let login = provider.logins.first(where: { $0.id == profile }) else { return nil }
+        return (provider, login)
+    }
+}
+
+/// One of an agent's logins with what it has used. The default login has no id, and no name unless the host knows it.
+public struct UsageLogin: Identifiable, Hashable, Sendable {
+    public var id: String?
+    public var name: String?
+    public var windows: [UsageWindow]
+    /// Since when its checks fail, which leaves `windows` from before. Nil while they work.
+    public var failedAt: Int64? = nil
+
+    /// Shown, but not current: its last check failed.
+    public var isOutOfDate: Bool { failedAt != nil && !windows.isEmpty }
+
+    /// Plan windows. A note (today's tokens, a dollar balance) is not a limit.
+    public var limits: [UsageWindow] { windows.filter { $0.text == nil } }
+
+    public var tightest: UsageWindow? { limits.max { $0.percent < $1.percent } }
+}
+
+/// Another login of an agent (a signed-in account) and what it has used. No windows: no reading yet.
+public struct UsageLoginProfile: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var windows: [UsageWindow]
+    public var updatedAt: Int64
+    /// Since when its checks fail, which leaves `windows` from before. Nil while they work.
+    public var failedAt: Int64? = nil
 }
 
 public struct UsageWindow: Codable, Hashable, Sendable, Identifiable {
@@ -168,6 +285,18 @@ public struct Backend: Codable, Hashable, Sendable, Identifiable {
     /// Only for an agent that runs on Node.js, on a computer without its own: Codync's copy
     /// is `missing` or `added`.
     public var node: String?
+    /// Its login profiles beside the default one (nil from older hosts, which hides the feature).
+    public var loginProfiles: [LoginProfile]?
+    /// The login the computer already has, beside `loginProfiles` (nil from older hosts).
+    public var defaultLoginProfile: DefaultLoginProfile?
+    /// How an account login profile of it signs in: `terminal` (its CLI), or `browser` (the agent itself, on the
+    /// computer). nil: the agent keeps one sign-in of its own, so only API key profiles can be added to it.
+    public var loginProfileSignIn: String?
+    /// The variable names its API key usually goes in, to start a key form with.
+    public var loginKeys: [String]?
+
+    /// An account login profile's agent signs it in itself, in a browser on the computer: no terminal opens.
+    public var loginProfilesSignInInBrowser: Bool { loginProfileSignIn == "browser" }
 
     /// It can't run until Node.js is added to the computer.
     public var needsNode: Bool { node == "missing" }
@@ -221,6 +350,8 @@ public struct Hello: Codable, Sendable {
     public var hostId: String
     public var name: String
     public var version: String
+    /// The host's store schema, which the mirror's rows were synced under (missing from older hosts).
+    public var schema: Int?
     public var os: String
     /// laptop · macmini · macstudio · imac · macpro · desktop · linux (missing from older hosts).
     public var device: String?
@@ -243,8 +374,38 @@ public struct Hello: Codable, Sendable {
     public var canUpdate: Bool?
     /// The latest release the computer found; nil while unknown (development builds, older hosts).
     public var latestVersion: String?
-    /// This phone paired without the computer joining its account: it calls `joinAccount` to finish (older hosts: nil).
-    public var joinAccount: Bool?
+    /// The computer could join an account: a signed-in phone may offer to add it (`HostClient.joinAccount`).
+    public var canJoinAccount: Bool?
+    /// A bot with a new message moves to the top of the roster (missing from older hosts).
+    public var autoOrder: Bool?
+    /// This host serves workflows. Missing on older hosts, which is the same as false.
+    public var workflows: Bool?
+    /// This host starts a thread the user asks for (`startThread`). Missing on older hosts: it doesn't.
+    public var startThread: Bool?
+    /// A thread may start without a bot, on an agent it names (`startThread` without `botId`). Missing on older hosts.
+    public var threadsWithoutBot: Bool?
+    /// A routine can name the folder its runs work in (`folder`). Missing on older hosts: it can't.
+    public var routineFolder: Bool?
+    /// A bot has projects (`Bot.projects`) and lives in its own folder. Missing on older hosts: its `cwd` is the project.
+    public var projects: Bool?
+    /// A new worktree gets the bot's `sharedFolders` linked: the setting shows. Missing on older hosts.
+    public var worktreeFill: Bool?
+    /// A thread without a bot gets a folder of its own when none is sent.
+    public var threadFolders: Bool?
+    /// A bot's `maxThreads` may be null: Unlimited shows in its settings. Missing on older hosts.
+    public var unlimitedThreads: Bool?
+    /// A thread's work row names its model, which `setThreadModel` switches. Missing on older hosts.
+    public var threadModel: Bool?
+    /// `setThreadModel` also switches a thread's agent and login (`backend`, `loginProfile`). Missing on older hosts.
+    public var threadAgent: Bool?
+    /// The user may rename their threads (`renameWork`), and a thread's work row carries how full its context is.
+    /// Missing on older hosts.
+    public var renameThreads: Bool?
+    /// How many days after a thread last finished the computer deletes it, 0 never (`setThreadKeepDays`). Missing on
+    /// older hosts, which don't list older threads (`olderThreads`) either.
+    public var threadKeepDays: Int?
+    /// The apps given MCP access can be listed and revoked here (`mcpClients`, `mcpClientRevoke`). Missing on older hosts.
+    public var mcpAccess: Bool?
 }
 
 public struct RecentWorkspace: Codable, Sendable, Identifiable {
@@ -303,6 +464,8 @@ public struct BotDraft: Codable, Hashable, Sendable {
     public var avatarShape: String
     public var backend: String
     public var command: String?
+    /// The login profile it runs on. Sent as null when nil (`BotUpdate`): the login the computer already has.
+    public var loginProfile: String?
     public var cwd: String
     public var permission: String
     /// Sent as null when nil (`BotUpdate`): the agent's default.
@@ -313,6 +476,10 @@ public struct BotDraft: Codable, Hashable, Sendable {
     /// Nil where the host has none (an older one), so it isn't sent.
     public var fallbacks: [BotFallback]?
     public var selfFallbacks: Bool?
+    /// Advisor mode's agent for the threads; nil turns it off (sent as null by `BotUpdate`).
+    public var threadAgent: BotFallback?
+    /// Nil where the host has no Advisor mode (an older one), so neither it nor `threadAgent` is sent.
+    public var threadFallbacks: [BotFallback]?
     public var pinned: Bool?
     public var hidden: Bool?
     public var notify: Bool?
@@ -327,6 +494,20 @@ public struct BotDraft: Codable, Hashable, Sendable {
     public var sharedMemory: Bool?
     /// Only sent when the user changes it.
     public var harnessMemory: Bool?
+    /// Nil where the host offers no setting (a new bot, an agent it can't ask), so it isn't sent.
+    public var compaction: CompactionThreshold?
+    /// Nil where the host has no box (an older one, a new bot), so it isn't sent.
+    public var maxThreads: ThreadLimit?
+    /// Nil where the host has no such setting, so it isn't sent.
+    public var threadWorktrees: Bool?
+    /// Nil where the host has no such setting, so it isn't sent.
+    public var slowNearLimit: Bool?
+    /// The whole list, the first the default. Nil where the host has no projects (an older one), so it isn't sent.
+    public var projects: [String]?
+    /// Nil where the host has no such setting, so it isn't sent.
+    public var worktreeMode: WorktreeMode?
+    /// The whole map, per project. Nil where the host has no such setting, so it isn't sent.
+    public var sharedFolders: [String: [String]]?
 
     public init(name: String = "", description: String = "", avatarColor: String = AvatarPalette.colors.randomElement()!.id,
                 avatarShape: String = AvatarPalette.shapes.randomElement()!, backend: String = "claude", cwd: String = "",
@@ -349,6 +530,7 @@ public struct BotDraft: Codable, Hashable, Sendable {
         avatarShape = bot.avatarShape
         backend = bot.backend
         command = bot.command
+        loginProfile = bot.loginProfile
         cwd = bot.managedWorkspace ? "" : bot.cwd
         permission = bot.permission
         mode = bot.mode
@@ -357,6 +539,8 @@ public struct BotDraft: Codable, Hashable, Sendable {
         fastMode = bot.fastMode
         fallbacks = bot.fallbacks
         selfFallbacks = bot.selfFallbacks
+        threadAgent = bot.threadAgent
+        threadFallbacks = bot.threadFallbacks
         pinned = bot.pinned
         hidden = bot.hidden
         notify = bot.notify
@@ -366,6 +550,60 @@ public struct BotDraft: Codable, Hashable, Sendable {
         manageTeam = bot.manageTeam
         offeredToNetwork = bot.offeredToNetwork
         reachableByAssistants = bot.reachableByAssistants
+        compaction = bot.compaction
+        maxThreads = bot.maxThreads
+        threadWorktrees = bot.threadWorktrees
+        slowNearLimit = bot.slowNearLimit
+        projects = bot.projects
+        worktreeMode = bot.worktreeMode
+        sharedFolders = bot.sharedFolders
+    }
+
+    /// Adds `path` as the last project (the default when it's the first); one already there stays where it is.
+    public mutating func addProject(_ path: String) {
+        var list = projects ?? []
+        if !list.contains(path) { list.append(path) }
+        projects = list
+    }
+
+    public mutating func removeProject(_ path: String) {
+        projects?.removeAll { $0 == path }
+        sharedFolders?[path] = nil
+    }
+
+    /// The folders of `project` linked into each of its new worktrees.
+    public func sharedFolders(of project: String) -> [String] { sharedFolders?[project] ?? [] }
+
+    /// `input` as the host takes a shared folder's name, a plain path inside the project (`node_modules`, `.cache/pip`):
+    /// trimmed, no `./` or trailing slash; nil for an absolute path, one with `..`, or nothing.
+    public static func sharedFolderName(_ input: String) -> String? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = text.split { $0 == "/" || $0 == "\\" }.filter { $0 != "." }
+        let absolute = text.hasPrefix("/") || text.hasPrefix("\\") || text.range(of: "^[A-Za-z]:", options: .regularExpression) != nil
+        guard !absolute, !parts.isEmpty, !parts.contains("..") else { return nil }
+        return parts.joined(separator: "/")
+    }
+
+    /// Adds `input` to `project`'s shared folders (once); false for a name `sharedFolderName` refuses.
+    @discardableResult
+    public mutating func addSharedFolder(_ input: String, to project: String) -> Bool {
+        guard let name = Self.sharedFolderName(input) else { return false }
+        var list = sharedFolders(of: project)
+        if !list.contains(name) { list.append(name) }
+        sharedFolders = (sharedFolders ?? [:]).merging([project: list]) { $1 }
+        return true
+    }
+
+    public mutating func removeSharedFolder(_ name: String, from project: String) {
+        let list = sharedFolders(of: project).filter { $0 != name }
+        sharedFolders?[project] = list.isEmpty ? nil : list
+    }
+
+    /// Moves `path` first: threads start there.
+    public mutating func makeDefaultProject(_ path: String) {
+        guard var list = projects, let index = list.firstIndex(of: path) else { return }
+        list.insert(list.remove(at: index), at: 0)
+        projects = list
     }
 
     /// This draft with each field it hasn't changed from `base` (the bot as the form loaded it) taken from `fresh`
@@ -377,10 +615,12 @@ public struct BotDraft: Codable, Hashable, Sendable {
             if self[keyPath: field] == base[keyPath: field] { draft[keyPath: field] = fresh[keyPath: field] }
         }
         follow(\.name); follow(\.description); follow(\.avatarColor); follow(\.avatarShape); follow(\.backend)
-        follow(\.command); follow(\.cwd); follow(\.permission); follow(\.mode); follow(\.model); follow(\.modelOptions)
-        follow(\.fastMode); follow(\.fallbacks); follow(\.selfFallbacks); follow(\.pinned); follow(\.hidden)
+        follow(\.command); follow(\.loginProfile); follow(\.cwd); follow(\.permission); follow(\.mode); follow(\.model); follow(\.modelOptions)
+        follow(\.fastMode); follow(\.fallbacks); follow(\.selfFallbacks); follow(\.threadAgent); follow(\.threadFallbacks); follow(\.pinned); follow(\.hidden)
         follow(\.notify); follow(\.connectors); follow(\.skills); follow(\.computer); follow(\.manageTeam)
         follow(\.sharedMemory); follow(\.harnessMemory); follow(\.offeredToNetwork); follow(\.reachableByAssistants)
+        follow(\.compaction); follow(\.maxThreads); follow(\.threadWorktrees); follow(\.slowNearLimit); follow(\.projects); follow(\.worktreeMode)
+        follow(\.sharedFolders)
         return draft
     }
 }

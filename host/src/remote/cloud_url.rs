@@ -78,6 +78,15 @@ pub fn when_on(store: &Store) -> Option<Address> {
     )
 }
 
+/// The cloud a Codync Cloud computer's keeper gets its vault key from: `CODYNC_CLOUD_URL`, else this build's.
+#[cfg(unix)]
+pub fn keeper_cloud_url() -> String {
+    let env = std::env::var("CODYNC_CLOUD_URL").ok();
+    let builtin = Environment::current().cloud_url();
+    resolve(false, Candidate { url: env.as_deref(), token: None }, Candidate::default(), builtin)
+        .map_or_else(|| builtin.to_owned(), |address| address.url)
+}
+
 /// The cloud base URL in use, or `None` when the cloud is off.
 pub fn url(store: &Store) -> Option<String> {
     current(store).map(|address| address.url)
@@ -105,7 +114,7 @@ fn resolve(off: bool, env: Candidate, saved: Candidate, builtin: &str) -> Option
 }
 
 /// https, or plain http to this computer (local dev). No user name, password, path, query or fragment.
-fn parse_url(raw: &str) -> Option<String> {
+pub(crate) fn parse_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
@@ -206,12 +215,13 @@ fn restart(hub: &Hub) -> CloudStatus {
     let address = current(&hub.store);
     cloud::update_status(hub, |s| show(s, address.as_ref()));
     hub.cloud.config.send_modify(|g| *g += 1);
+    // The Network page's cloud assistants show only while the account's cloud can be reached.
+    crate::network::emit(hub);
     hub.cloud.status()
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::remote::identity::Identity;
     use serde_json::json;

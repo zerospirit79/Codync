@@ -11,6 +11,11 @@ class WidgetFeedTest {
         assertEquals(listOf("approval", "working", "idle"), widgetBots(mapOf("mac" to bots)).map { it.id })
     }
 
+    @Test fun `a group room is not a bot, so the widgets leave it out (issue 549)`() {
+        val bots = listOf(Bot("a", "Ada"), Bot("room", "Room", kind = "group"))
+        assertEquals(listOf("a"), widgetBots(mapOf("mac" to bots)).map { it.id })
+    }
+
     @Test fun `every computer's bots share one order and keep the computer they live on`() {
         val bots = widgetBots(mapOf("mac" to listOf(Bot("a", "Mac idle"), Bot("b", "Mac working", status = "working")),
             "linux" to listOf(Bot("a", "Linux approval", status = "needsInput"))))
@@ -48,6 +53,9 @@ class WidgetFeedTest {
         assertTrue(usageLimits(UsageReport()).isEmpty())
         val noted = UsageReport(listOf(UsageProvider("vibe", "Mistral Vibe", listOf(UsageWindow("cost", "Cost today", 0.0, text = "$1.50")))))
         assertTrue(usageLimits(noted).isEmpty())
+        val logins = UsageReport(listOf(UsageProvider("claude", "Claude", listOf(UsageWindow("five_hour", "5-hour", 10.0)),
+            loginProfiles = listOf(UsageLoginProfile("p1", "Work", listOf(UsageWindow("seven_day", "Weekly", 90.0)))))))
+        assertEquals(listOf("Claude Weekly"), usageLimits(logins).map { "${it.provider} ${it.window.label}" })
     }
 
     @Test fun `the most urgent bot is the first at work and nobody when all are quiet`() {

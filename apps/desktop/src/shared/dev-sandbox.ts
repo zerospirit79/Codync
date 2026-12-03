@@ -15,12 +15,29 @@ export function sandboxPorts(claimed: Iterable<number>): number[] {
   return Array.from({ length: 100 }, (_, i) => 19300 + i).filter((port) => !taken.has(port))
 }
 
+/** The cloud a sandbox uses: the dev cloud with `--cloud`; its own local cloud with `--local-cloud`, and by default on a branch that changes cloud/ (not on Windows, where it doesn't run yet: tools/local-cloud.mjs); else none. */
+export function sandboxCloudMode(o: { cloud?: boolean; localCloud?: boolean; changesCloud: boolean; windows: boolean }): 'dev' | 'local' | 'off' {
+  if (o.cloud) return 'dev'
+  return o.localCloud || (o.changesCloud && !o.windows) ? 'local' : 'off'
+}
+
 /** The Clerk development secret key a sandbox may use: the environment's, else the `.env` file's `CODYNC_CLERK_SECRET_KEY`; null when neither is set. Anything but an `sk_test_` key throws, so production is never reached. */
 export function devClerkSecretKey(fromEnv: string | undefined, envFile: string | undefined) {
   const raw = fromEnv ?? /^CODYNC_CLERK_SECRET_KEY=(.+)$/m.exec(envFile ?? '')?.[1] ?? ''
   const key = raw.trim().replace(/^["']|["']$/g, '')
   if (key && !key.startsWith('sk_test_')) throw new Error('CODYNC_CLERK_SECRET_KEY must be the development instance key (sk_test_...).')
   return key || null
+}
+
+/** The Clerk test account a sandbox signs into (tools/dev-account.mjs). */
+export const testAccountEmail = (name: string) => `sandbox-${name}+clerk_test@example.com`
+
+const TEST_ACCOUNT = /^sandbox-.+\+clerk_test@example\.com$/i
+
+/** The Clerk users `--prune` deletes: sandbox test accounts (every email a `sandbox-*+clerk_test` one) that no sandbox folder on this computer owns. Any other user never matches. */
+export function orphanTestAccounts<T extends { id: string; emails: string[] }>(users: T[], sandboxNames: string[]) {
+  const owned = new Set(sandboxNames.map((name) => testAccountEmail(name).toLowerCase()))
+  return users.filter(({ emails }) => emails.length > 0 && emails.every((e) => TEST_ACCOUNT.test(e)) && !emails.some((e) => owned.has(e.toLowerCase())))
 }
 
 /** `Codync Dev (feat-x)` for `~/.codync-dev-feat-x`; any other host data folder shows by its name. */
