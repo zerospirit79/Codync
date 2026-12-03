@@ -326,30 +326,47 @@ npx playwright test -c e2e/playwright.config.ts console.spec.ts
 
 ## Обновление из upstream и куда пушить
 
-В репозитории два remote:
+В репозитории три remote:
 
-- `origin` — форк **zerospirit79/Codync** (`git@github.com:zerospirit79/Codync`), сюда
-  уходят наши ветки;
-- `upstream` — исходный **leepokai/Codync** (`https://github.com/leepokai/Codync`).
+- `origin` — форк на GitHub, **zerospirit79/Codync** (`git@github.com:zerospirit79/Codync`);
+- `altlinux` — зеркало форка на **altlinux.space** в Gitea
+  (`ssh://forgejo@altlinux.space/zerospirit/Codync.git`);
+- `upstream` — исходный проект **leepokai/Codync** (`https://github.com/leepokai/Codync`).
 
-Если `upstream` ещё не добавлен:
+Ветки: рабочая — `master`, в неё влит `feature/agent-console` и наши правки. GitHub-форк
+принимает её как `main` (там это основная ветка), altlinux.space — как `master`. Поэтому
+пушим одну и ту же ветку под двумя именами.
+
+Если `upstream` или `altlinux` ещё не добавлены:
 
 ```bash
 git remote add upstream https://github.com/leepokai/Codync.git
+git remote add altlinux ssh://forgejo@altlinux.space/zerospirit/Codync.git
 ```
 
 Подтянуть изменения исходного проекта и перенести на них нашу ветку:
 
 ```bash
 git fetch upstream
-git checkout main
-git merge --ff-only upstream/main        # или git pull --rebase upstream main
-git push origin main
-
-git checkout feature/agent-console
-git rebase main                          # или git merge main
-git push origin feature/agent-console
+git checkout master
+git merge upstream/main                  # или git pull --rebase upstream main
+git push origin master:main              # GitHub-форк
+git push altlinux master                 # altlinux.space
 ```
+
+Ветку разработки пушим так же в оба места, ребейзом на `master`:
+
+```bash
+git checkout feature/agent-console
+git rebase master                        # или git merge master
+git push origin feature/agent-console
+git push altlinux feature/agent-console  # если нужна и там
+```
+
+Ветка разработки исходного проекта — `dev`; для неё те же команды с `upstream/dev`.
+
+Релизы собираются из `master`: тег `v2.57.0` и файлы из `~/codync-release-2.57.0/`
+публикуются отдельно на GitHub и на altlinux.space (см. «Установка»).
 
 Ветка разработки исходного проекта — `dev`; для неё те же команды с `upstream/dev`.
 
