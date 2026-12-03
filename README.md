@@ -86,29 +86,39 @@ Codync превращает CLI-агентов, установленных на 
 - **Push** идёт через маленький ретранслятор, который хранит ключ APNs; хост хранит только
   зашифрованные тикеты устройств.
 
-### Установка (исходный проект)
+### Установка
 
-Готовых сборок этого форка нет: прототип собирается из исходников (см. «Сборка и запуск
-прототипа»). Ниже — установка исходного Codync из его релизов.
+Сборки этого форка — Linux x86_64: приложение (AppImage) и хост. Они лежат в релизах форка:
+[GitHub](https://github.com/zerospirit79/Codync/releases) и
+[altlinux.space](https://altlinux.space/zerospirit/Codync/releases). macOS, Windows и iOS
+собираются только в исходном проекте — их берите из его релизов (ссылки ниже).
 
-**Одной строкой** (macOS или Linux):
+**Одной строкой** (Linux):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh | sh
+# релиз на GitHub
+curl -fsSL https://raw.githubusercontent.com/zerospirit79/Codync/main/packaging/install.sh | sh
+
+# релиз на altlinux.space
+curl -fsSL https://altlinux.space/zerospirit/Codync/raw/branch/master/packaging/install.sh | \
+  CODYNC_RELEASES_URL=https://altlinux.space/zerospirit/Codync/releases sh
 ```
 
-На Mac скрипт ставит приложение (хост внутри него), на Linux — хост и, если есть графическая
-сессия, приложение для рабочего стола. Для серверов и headless-Mac добавьте
-`sh -s -- --host-only`. Повторный запуск обновляет установку.
+Скрипт ставит хост и, если есть графическая сессия, приложение для рабочего стола (вместе с
+`.desktop` и регистрацией обработчика `codync://`); для серверов и headless-машин добавьте
+`sh -s -- --host-only`. Повторный запуск обновляет установку. Если на выбранной площадке нет
+релиза с файлами, скрипт честно скажет об этом — тогда опубликуйте релиз там или задайте
+`CODYNC_VERSION=v2.57.0` (и `CODYNC_RELEASES_URL` для другой площадки).
 
 - **macOS** — [codync-macos.dmg](https://github.com/leepokai/Codync/releases/latest/download/codync-macos.dmg)
-  или `brew install --cask leepokai/codync/codync`.
+  или `brew install --cask leepokai/codync/codync` (из исходного проекта).
 - **Windows** — [codync-windows-x64.exe](https://github.com/leepokai/Codync/releases/latest/download/codync-windows-x64.exe);
-  установщик пока не подписан, SmartScreen спросит подтверждение.
+  установщик пока не подписан, SmartScreen спросит подтверждение (из исходного проекта).
 - **iPhone** — [App Store](https://apps.apple.com/app/codync/id6760984418), затем QR-код из
   «Pair iPhone…» на компьютере или `codync-host pair`.
-- **Linux** — тот же скрипт ставит хост и AppImage; вручную — `codync-linux-<arch>.AppImage`,
-  `.deb` или `.tar.gz` из [Releases](https://github.com/leepokai/Codync/releases/latest).
+- **Linux** — тот же скрипт ставит хост и AppImage; вручную — файлы из
+  [релизов форка](https://github.com/zerospirit79/Codync/releases) (`codync-linux-x86_64.AppImage`
+  и `codync-host-linux-x86_64.tar.gz`).
 
 ```bash
 codync-host install   # служба systemd --user (Linux) или launchd (macOS)
