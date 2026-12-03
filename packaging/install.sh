@@ -1,5 +1,12 @@
 #!/bin/sh
-# Codync installer — curl -fsSL https://raw.githubusercontent.com/zerospirit79/Codync/main/packaging/install.sh | sh
+# Codync installer
+#
+#   GitHub:         curl -fsSL https://raw.githubusercontent.com/zerospirit79/Codync/main/packaging/install.sh | sh
+#   altlinux.space: curl -fsSL https://altlinux.space/zerospirit/Codync/raw/branch/master/packaging/install.sh | sh
+#
+# Either command downloads this fork's latest release from GitHub. A release carrying the assets must
+# exist on the platform the installer downloads from: to install from the altlinux.space one, run
+#   … | CODYNC_RELEASES_URL=https://altlinux.space/zerospirit/Codync/releases sh
 #
 #   macOS: the Codync app (the host ships inside it)
 #   Linux: codync-host, plus the desktop app when a display is present
@@ -9,9 +16,12 @@
 #   --app         Linux: also install the desktop app without a display
 # Environment:
 #   CODYNC_VERSION  a release tag such as v2.2.1 (default: latest)
-#   CODYNC_RELEASES_URL  another release channel with GitHub's layout (the upstream channel is
-#                   https://github.com/leepokai/Codync/releases; dev cloud computers: the dev channel, which
-#                   has the host only: use it with --host-only)
+#   CODYNC_RELEASES_URL  the release channel, in GitHub's or Gitea/Forgejo's layout: this fork's GitHub
+#                   releases by default, https://altlinux.space/zerospirit/Codync/releases for the
+#                   altlinux.space one, https://github.com/leepokai/Codync/releases for upstream
+#                   (dev cloud computers: the dev channel, which has the host only: use it with --host-only)
+#   CODYNC_API      the API that names the latest release (default: api.github.com, otherwise the release
+#                   host's /api/v1)
 #   CODYNC_BIN_DIR  where binaries go (default: ~/.local/bin, /usr/local/bin as root)
 set -eu
 
@@ -31,7 +41,48 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 RELEASES=${CODYNC_RELEASES_URL:-https://github.com/zerospirit79/Codync/releases}
 RELEASES=${RELEASES%/}
 VERSION=${CODYNC_VERSION:-latest}
-if [ "$VERSION" = latest ]; then BASE=$RELEASES/latest/download; else BASE=$RELEASES/download/v${VERSION#v}; fi
+
+# The tag of the newest release, from the channel's API: GitHub answers releases/latest there, Gitea and
+# Forgejo list their releases. `owner` and `repo` come from the release channel's URL.
+latest_tag() {
+  host=${RELEASES#*://}
+  host=${host%%/*}
+  # <owner>/<repo>/releases, with any path in front of it a hosted Gitea may add.
+  path=${RELEASES#*://*/}
+  path=${path%/releases}
+  repo=${path##*/}
+  path=${path%/*}
+  owner=${path##*/}
+  api=${CODYNC_API:-}
+  if [ -z "$api" ]; then
+    case $host in
+      github.com | www.github.com) api=https://api.github.com ;;
+      *) api=${RELEASES%%://*}://$host/api/v1 ;;
+    esac
+  fi
+  api=${api%/}
+  if [ "$host" = github.com ] || [ "$host" = www.github.com ]; then
+    url=$api/repos/$owner/$repo/releases/latest
+  else
+    url="$api/repos/$owner/$repo/releases?limit=1&draft=false&prerelease=false"
+  fi
+  curl -fsSL "$url" 2>/dev/null |
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+if [ "$VERSION" != latest ]; then
+  BASE=$RELEASES/download/v${VERSION#v}
+else
+  # GitHub serves releases/latest/download for the newest release; Gitea and Forgejo only have
+  # download/<tag>, so their latest tag comes from the API.
+  BASE=$RELEASES/latest/download
+  if ! curl -fsSL -o /dev/null "$BASE/codync-host-compat.json" 2>/dev/null; then
+    tag=$(latest_tag)
+    [ -n "$tag" ] ||
+      die "no release with assets at $RELEASES: publish one there first, or pass CODYNC_VERSION=v<version>"
+    BASE=$RELEASES/download/$tag
+  fi
+fi
 
 case $(uname -s) in
   Darwin) OS=macos ;;
