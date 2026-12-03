@@ -55,6 +55,17 @@ export function ProcessesPane({ onOpenBot }: { onOpenBot?: (botId: string) => vo
     }).slice(0, 400)
   }, [agentRoots, data, filter, query])
 
+  // Sessions in this process's folder first: a TUI is usually showing one of them.
+  // Every hook stays above the early returns: a hook after them changes the hook count
+  // between the loading render and the loaded one, which React rejects (#310).
+  const picked = useMemo(() => {
+    const text = sessionQuery.trim().toLowerCase()
+    const here = (s: ConsoleOpencodeSession) => adopting?.cwd != null && s.cwd === adopting.cwd
+    return (sessions ?? [])
+      .filter((s) => !text || `${s.title} ${s.cwd}`.toLowerCase().includes(text))
+      .sort((a, b) => Number(here(b)) - Number(here(a)) || b.updatedAt - a.updatedAt)
+  }, [adopting, sessionQuery, sessions])
+
   if (!data) return <ConsoleLoading label="Reading processes…" />
   if (!data.supported) return <ConsoleEmpty icon="desktopcomputer" title="This computer doesn't expose its process list" message={data.error} />
 
@@ -101,15 +112,6 @@ export function ProcessesPane({ onOpenBot }: { onOpenBot?: (botId: string) => vo
       setAdoptBusy(null)
     }
   }
-
-  // Sessions in this process's folder first: a TUI is usually showing one of them.
-  const picked = useMemo(() => {
-    const text = sessionQuery.trim().toLowerCase()
-    const here = (s: ConsoleOpencodeSession) => adopting?.cwd != null && s.cwd === adopting.cwd
-    return (sessions ?? [])
-      .filter((s) => !text || `${s.title} ${s.cwd}`.toLowerCase().includes(text))
-      .sort((a, b) => Number(here(b)) - Number(here(a)) || b.updatedAt - a.updatedAt)
-  }, [adopting, sessionQuery, sessions])
 
   return (
     <VStack align="stretch" gap={0} className="console-pane">
