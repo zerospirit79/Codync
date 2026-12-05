@@ -52,7 +52,7 @@ export const remoteInfoCommand = (port: number, folder = '.codync', shell: Remot
   }
 }
 
-const INSTALL_SCRIPT = 'https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh'
+const INSTALL_SCRIPT = 'https://raw.githubusercontent.com/zerospirit79/Codync/main/packaging/install.sh'
 /** The service step prints this when linger is off and turning it on needs sudo (`SSH_LINGER_COMMAND`). */
 export const LINGER_NEEDED = 'codync-linger-needed'
 
