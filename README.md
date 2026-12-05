@@ -8,7 +8,6 @@
 Ваши агенты и подписки — Claude Code, Codex, Gemini CLI, Cursor и ещё 40+ — как коллеги, которым
 можно написать с телефона.
 
-
 [Website](https://www.codync.dev) · [Docs](https://www.codync.dev/docs) · [Compare](https://www.codync.dev/compare) · [Launch film](https://youtu.be/QAhyZWpV70U) · [X @trycodync](https://x.com/trycodync) · <ins>[Support Codync ☕](https://ko-fi.com/leepokai)</ins>
 
 [![Star Codync on GitHub](https://img.shields.io/github/stars/leepokai/Codync?style=social&label=Star)](https://github.com/leepokai/Codync/stargazers)
@@ -49,8 +48,8 @@ macOS: Apple Silicon + Intel (DMG) · Windows: x64 installer · Linux: AppImage 
 > агентов** для рабочего стола. Английский оригинал README сохранён без изменений:
 > [README.en.md](README.en.md).
 >
-> Ветка с нашими изменениями: `feature/agent-console` (консоль агентов — `58e0b205`, панель
-> pi-watch — `7a453de9`). Она не влита в `main` и не опубликована как релиз.
+> Ветка с нашими изменениями: `master` — в неё влиты консоль агентов (`58e0b205`), панель
+> pi-watch (`7a453de9`), Android-клиент и наши настройки. Релизы форка собираются из неё.
 
 ## Что такое Codync
 
@@ -143,7 +142,7 @@ curl -fsSL https://altlinux.space/zerospirit/Codync/raw/branch/master/packaging/
 `.desktop` и регистрацией обработчика `codync://`); для серверов и headless-машин добавьте
 `sh -s -- --host-only`. Повторный запуск обновляет установку. Если на выбранной площадке нет
 релиза с файлами, скрипт честно скажет об этом — тогда опубликуйте релиз там или задайте
-`CODYNC_VERSION=v2.57.0` (и `CODYNC_RELEASES_URL` для другой площадки).
+`CODYNC_VERSION=v2.58.1` (и `CODYNC_RELEASES_URL` для другой площадки).
 
 - **macOS** — [codync-macos.dmg](https://github.com/leepokai/Codync/releases/latest/download/codync-macos.dmg)
   или `brew install --cask leepokai/codync/codync` (из исходного проекта).
@@ -400,10 +399,8 @@ git push altlinux feature/agent-console  # если нужна и там
 
 Ветка разработки исходного проекта — `dev`; для неё те же команды с `upstream/dev`.
 
-Релизы собираются из `master`: тег `v2.57.0` и файлы из `~/codync-release-2.57.0/`
+Релизы собираются из `master`: тег `v2.58.1` и файлы из `~/codync-release-2.58.1/`
 публикуются отдельно на GitHub и на altlinux.space (см. «Установка»).
-
-Ветка разработки исходного проекта — `dev`; для неё те же команды с `upstream/dev`.
 
 ## Лицензия
 
