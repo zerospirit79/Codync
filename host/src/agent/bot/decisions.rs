@@ -72,14 +72,14 @@ impl Actor {
         }
         self.close_seg();
         // A thread's card is answered by a press alone: what the user types in the chat is for the bot there.
-        let data = if self.cfg.is_thread() { decision::pressed_only(data) } else { data };
+        let data = if self.cfg.cards_in_chat() { decision::pressed_only(data) } else { data };
         let Some(card) = self.add_for_user(EntryKind::Notice, data) else {
             let _ = reply.send(Err(anyhow!("couldn't save the card")));
             return;
         };
         let question = card.data["question"].as_str().unwrap_or_default();
         self.hub.set_runtime(&self.cfg.id, |r| {
-            r.status = BotStatus::NeedsInput;
+            r.status = BotStatus::NeedsYou;
             r.activity = format!("Asks: {question}");
         });
         // Tapping it opens where the card is: the thread the user started, else its bot's chat.
@@ -95,7 +95,7 @@ impl Actor {
 
     pub(super) fn expire_abandoned_decisions(&mut self) {
         let now = Instant::now();
-        let thread = self.cfg.is_thread();
+        let thread = self.cfg.cards_in_chat();
         let gone: Vec<_> = self
             .asked
             .iter()
@@ -136,7 +136,7 @@ impl Actor {
     fn continue_after_decision(&self) {
         if self.asked.is_empty() && self.perms.is_empty() && self.turn.is_some() && !self.stop_requested {
             self.hub.set_runtime(&self.cfg.id, |r| {
-                if r.status == BotStatus::NeedsInput {
+                if r.status == BotStatus::NeedsYou {
                     r.status = BotStatus::Working;
                     r.activity = "Continuing…".into();
                 }
@@ -155,7 +155,7 @@ impl Actor {
         self.expire_abandoned_decisions();
         let mut card = decision::pending_card(&self.hub.store, id)?;
         // A thread's card is in its bot's chat, numbered with that chat's turns.
-        let this_turn = self.cfg.is_thread() || self.turn == Some(card.turn);
+        let this_turn = self.cfg.cards_in_chat() || self.turn == Some(card.turn);
         if !self.asked.contains_key(id) || self.stop_requested || !this_turn {
             decision::expire(&self.hub, id);
             return Err(anyhow!("that card expired: no live call is waiting"));
@@ -237,7 +237,7 @@ impl Actor {
             match self.decided(&id, text, Some(&entry), None) {
                 Ok(_) => return true,
                 Err(error) => {
-                    tracing::warn!(%error, "typed choice was not acknowledged");
+                    tracing::warn!(error = format!("{error:#}"), "typed choice was not acknowledged");
                     // Never send it again after delivery or a failed handoff.
                     return self.hub.store.entry(entry_id).is_some_and(|e| e.data["from"] == "decision");
                 }

@@ -45,8 +45,9 @@ def mcp_call(server_name, tool, arguments):
         assert any(t["name"] == tool for t in tools["result"]["tools"])
         if server_name == "team":
             assert {"list_bots", "message_bot"} <= {t["name"] for t in tools["result"]["tools"]}
-            roster = rpc(3, "tools/call", {"name": "list_bots", "arguments": {}})
-            assert any(b["id"] == arguments["botId"] for b in json.loads(roster["result"]["content"][0]["text"])["bots"])
+            roster = json.loads(rpc(3, "tools/call", {"name": "list_bots", "arguments": {}})["result"]["content"][0]["text"])
+            # The roster comes a page at a time: on a later page (a sandbox full of bots) the target isn't in the first.
+            assert roster.get("next") or any(b["id"] == arguments["botId"] for b in roster["bots"])
         response = rpc(4, "tools/call", {"name": tool, "arguments": arguments})
         mcp.stdin.close()
         return response["result"]
@@ -138,7 +139,8 @@ def prompt(request):
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
-    if text.split("\n\n")[-1] == "CHAIN":
+    # A note the host adds after the user's words for some agents (Claude Code's add_task hint) isn't the command.
+    if [p for p in text.split("\n\n") if not p.startswith("[Codync: If this needs")][-1] == "CHAIN":
         reply = chain()
         if "Your final reply goes back to" in text:
             # A request turn messages no one: it hands the chain back in its reply.

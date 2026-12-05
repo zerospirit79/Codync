@@ -2,7 +2,7 @@
 
 The user's computers join private networks, and a bot on one messages a bot on another the way bots on one
 computer already do ([bot collaboration](bot-collaboration.md)). A computer can be in several networks (`home`,
-`work`), each kept apart ([several networks](#several-networks)). The apps mark it **Beta**. The network is the `codync-network` crate
+`work`), each kept apart ([several networks](#several-networks)). The network is the `codync-network` crate
 (`host/crates/network`, its own [README](../../host/crates/network/README.md)): peer to peer over QUIC
 ([iroh](https://iroh.computer)), with no Codync server involved. It is off until the user creates or joins a network.
 Why it is built this way, the options weighed and what comes next: [design](../design/codync-network.md).
@@ -144,9 +144,10 @@ that was off learns of a removal.
   elsewhere is reached by asking a local one. The network screens list them under their computer.
 - A letter to a computer that is away waits in the sender's outbox for up to a day, and so does one for a computer
   that has started but not offered its bots yet (it answers *later*; offering them calls everyone back). A reply
-  reaches its request even when the asking bot was renamed or hidden meanwhile. The chain's hop limit counts
+  reaches its request even when the asking bot was renamed or hidden meanwhile. The chain's hop count travels
   across computers (replies carry it back, one more handoff each), and the receiving computer enforces its own budgets:
-  8 handoffs per chain, a burst of 5 messages per pair of agents then one every 2 minutes, the same words twice in
+  8 handoffs per chain (unlike a chain between one computer's bots, which has no hop limit, only the
+  [usage brake](bot-collaboration.md#limits)), a burst of 5 messages per pair of agents then one every 2 minutes, the same words twice in
   10 minutes refused. A letter's id is at most 64 bytes, its addresses 256 (40 characters of any script), its body 64 KiB; what another computer
   offers is kept to its first 200 agents, names cut to 80 bytes and descriptions to 1 KiB. A letter that isn't a
   request (a notice, or a reply nobody waits for after a restart) shows as a "Note from …" notice in the bot's chat.
@@ -226,7 +227,7 @@ that was off learns of a removal.
   session answers with `message_bot` and `replyTo` = that id: an answer letter (`meta` completed) that ends the
   sender's request, which that computer takes since it asked; `message_bot` says `delivered`, or `queued` when the
   other computer is away or slow. A session may never answer, so a request to one (an agent that computer doesn't
-  offer as a Codync bot) doesn't hold one of the asker's 16 running slots. Such a request (from a bot or a session) stops waiting after a week, as failed. An answer to a session's own request
+  offer as a Codync bot) doesn't hold one of the asker's 16 slots for requests waiting to start. Such a request (from a bot or a session) stops waiting after a week, as failed. An answer to a session's own request
   always gets in.
 - **Bots**: a bot's `list_bots` lists the sessions here too, and its `message_bot` to a session's address leaves a
   letter under the request's id, from the bot's id, which no rename or restart changes (`remote::to_local_session`); the bot's exchange notice
@@ -234,7 +235,7 @@ that was off learns of a removal.
   reply turn, as from another computer, carrying the chain's hops; only the session it went to can end it, and only with the asking bot as `botId`. A letter a full inbox
   (100) drops unread ends its request as failed. A bot's id or address name wins over a session's saved address that
   happens to equal it (such a session isn't listed to bots). The
-  request is checked like any other (the bot's turn, the hop limit) but holds no running slot. A bot's request to a
+  request is checked like any other (the bot's turn, the usage brake) but holds no slot. A bot's request to a
   session on another computer goes as a letter like any other, and the session's answer comes back the same way.
   Kept in memory: after a host restart the session's answer reaches the bot as a new request, and an answer the bot
   hadn't taken yet (it was busy) is lost, its notice already completed.
@@ -383,8 +384,8 @@ queue, past the turn's end.
 | | `allow` | `auto` | `ask` |
 |---|---|---|---|
 | Agent mode | the bot's | the bot's when it is no freer than the agent's Auto mode, otherwise that | the bot's when it is no freer than Manual, otherwise the agent's asking mode (read-only on an agent with none, such as Codex) |
-| Permission requests that reach Codync | the bot's Approvals decide | always a card | always a card |
-| Requests after the turn (a background subagent), until the next thing in the bot's queue | the bot's Approvals decide | declined | declined |
+| Permission requests that reach Codync | a card, unless the bot's mode is `approveAll` | always a card | always a card |
+| Requests after the turn (a background subagent), until the next thing in the bot's queue | approved under `approveAll`, else declined | declined | declined |
 
 - The mode comes from the agent's own list by how freely each lets it act (`agent::modes::Modes::under`, the ranks
   agent fallbacks use), never freer than the bot works without the ceiling: a bot set to Auto on an agent without
@@ -400,7 +401,7 @@ queue, past the turn's end.
   messages, files, choice cards and reactions to the user, artifacts, and the listings and reads (bots, team, agents, routines, progress, dev
   servers and their logs, work, memory). Everything else is refused, and so is any tool added later until
   it is listed: routines, follow-ups, `message_bot`, new tasks, the bot's name, instructions, skills,
-  fallbacks and memory, dev servers, and `manage`. What the bot's Approve automatically would wave through for work
+  fallbacks and memory, dev servers, and `manage`. What a bot's mode that asks nothing would wave through for work
   that outlives the turn shows its card (`Ceilings::approves_by_itself`).
 - A turn under a ceiling isn't resumed after a host restart: the ceiling lives in memory, so the turn that picked it
   up would work on the sender's text as the bot is set.
@@ -437,7 +438,7 @@ Planned in order, with what each step touches: [what's left](../plans/codync-net
 - `host/src/network/`: the host's nodes (one per network, `mod.rs`), the saved networks (`saved.rs`), published bots
   and address names (`handles.rs`), the `network*` API methods, `networkView` and the `network` event (`api.rs`).
 - Clients: desktop `apps/desktop/src/renderer/views/settings/NetworkSection.tsx` (+ `NetworkCard.tsx`,
-  `NetworkSheets.tsx`, `RuleSheet.tsx`, `store/network.ts`) and the bot editor's `views/bots/NetworkSwitches.tsx`;
+  `NetworkSheets.tsx`, `RuleSheet.tsx`, `store/network.ts`) and the bot editor's Activity section in `views/bots/BotEditorView.tsx`;
   terminal `host/src/tui/manage/network.rs` (+ `network_setup.rs`, `network_rules.rs`) and `view/network.rs`
   (+ `view/network_rules.rs`); iPhone `apps/ios/Kit/Sources/CodyncUI/NetworkSheet.swift`; Android
   `apps/android/app/.../NetworkSheet.kt`.

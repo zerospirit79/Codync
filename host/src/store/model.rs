@@ -4,18 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// How a bot handles the permission requests that reach Codync (wire values `ask` / `auto`). Which ones reach it is
-/// the agent's mode (`BotConfig::mode`).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Permission {
-    /// Every request becomes an approval card on the phone. New bots start here, in the agent's Auto mode.
-    #[default]
-    Ask,
-    /// Requests are approved once, automatically.
-    Auto,
-}
-
 /// Transcript entry kinds (the `kind` column / wire field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -52,9 +40,18 @@ pub enum BotKind {
     Group,
 }
 
+/// A bot's answer about one project's agent config (`BotConfig::project_settings`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectChoice {
+    /// The project it was asked about: an answer counts only while it is the default project.
+    pub project: String,
+    /// The chat uses the project's agent config.
+    pub on: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-#[expect(clippy::struct_excessive_bools, reason = "independent user settings stored as plain JSON flags")]
 pub struct BotConfig {
     pub id: String,
     #[serde(default)]
@@ -94,14 +91,18 @@ pub struct BotConfig {
     /// default. Never a thread's or a group's.
     #[serde(default)]
     pub projects: Vec<String>,
+    /// The user's answer to using the default project's own agent config in the chat (`agent::project_settings`):
+    /// for which project, and yes or no. Only the host and `setProjectSettings` change it, never `updateBot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_settings: Option<ProjectChoice>,
     /// Per project (a path in `projects`): the ignored folders of its main checkout, relative to it, that each new
     /// worktree of it links to (`node_modules`), so a thread there doesn't fill them again (`chat::work::fill`).
     #[serde(default)]
     pub shared_folders: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    pub permission: Permission,
-    /// The agent mode to work in (see `codync_agent::modes`): its own id, or `auto` for its Auto mode under any id (an agent
-    /// without one keeps its own). None: the mode its sessions open in, the agent's default.
+    /// The agent mode to work in, which alone says how the bot is approved (see `codync_agent::modes`): its own id,
+    /// `auto` for its Auto mode under any id (an agent without one keeps its own), or on an agent that lists none
+    /// `ask` or `approveAll`. None: the mode its sessions open in, the agent's default. Codync's own tools that act
+    /// (a dev server, a team change) ask on a card unless it asks nothing (`Ceilings::approves_by_itself`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default)]
@@ -115,11 +116,11 @@ pub struct BotConfig {
     /// Agents that carry on, in order, when the bot's own can't answer (see `agent::fallback`).
     #[serde(default)]
     pub fallbacks: Vec<Fallback>,
-    /// Advisor mode: the agent the bot's threads run on when it isn't the chat's own (`agent::fallback::threads`);
+    /// Thread settings: the agent the bot's threads run on when it isn't the chat's own (`agent::fallback::threads`);
     /// none: the chat's, with the chat's fallbacks.
     #[serde(default)]
     pub thread_agent: Option<Fallback>,
-    /// In Advisor mode, the agents that carry on, in order, when the threads' own can't answer.
+    /// With Thread settings on, the agents that carry on, in order, when the threads' own can't answer.
     #[serde(default)]
     pub thread_fallbacks: Vec<Fallback>,
     /// The bot may set its own fallbacks (`chat` server's `set_fallbacks`). On unless the user turns it off.
@@ -146,6 +147,10 @@ pub struct BotConfig {
     /// one only, and the thread gets them even without a bot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
+    /// A plan thread (`chat::plan`): it reads and plans, never changes anything; copied from its task so every
+    /// actor-side check (its `chat` tools, its mode, the read-only gate) reads it here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
     /// The roster section it shows in; none when unset. Trimmed and checked (`hub::sections`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
@@ -173,8 +178,8 @@ pub struct BotConfig {
     /// The bot that created this one with `create_bot`; none when the user did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
-    /// Uses the memory shared by all bots ("yours"). Unset: on for a bot in its own workspace, off for one in a
-    /// project folder (see `chat::memory::shared`).
+    /// Uses the memory shared by all bots ("yours"). Unset: on (see `chat::memory::shared`); `false` only when the
+    /// user turned it off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_memory: Option<bool>,
     /// Keeps the harness's own memory (Claude Code's auto memory…) on beside Codync's. Off unless the user turns it
@@ -204,9 +209,20 @@ pub struct BotConfig {
     #[serde(default)]
     pub worktree_mode: WorktreeMode,
     /// Near its agent's usage limit the bot runs one thread at a time (`slowNearLimit`, see `chat::work::dispatch`):
-    /// on unless the user turns it off, which lets it run up to `max_threads` all the same.
-    #[serde(default = "yes")]
+    /// off unless the user turns it on; off, it runs up to `max_threads` near the limit too. One of the bot's usage
+    /// brakes ([`BRAKE_PERCENTS`]).
+    #[serde(default)]
     pub slow_near_limit: bool,
+    /// The usage (percent of a plan window) past which [`Self::slow_near_limit`] slows the bot down.
+    #[serde(default = "default_slow_percent")]
+    pub slow_near_limit_percent: u8,
+    /// Work bots hand each other without the user pauses for a Continue once an agent of the bot's is near its usage
+    /// limit (`pauseNearLimit`, see `chat::team::limit`): off unless the user turns it on.
+    #[serde(default)]
+    pub pause_near_limit: bool,
+    /// The usage (percent of a plan window) past which [`Self::pause_near_limit`] pauses.
+    #[serde(default = "default_pause_percent")]
+    pub pause_near_limit_percent: u8,
     #[serde(default)]
     pub created_at: i64,
 }
@@ -246,7 +262,26 @@ pub const MAX_THREADS: u8 = 6;
 /// The threads a bot runs at once unless the user changed it.
 pub const DEFAULT_THREADS: u8 = 3;
 
-#[expect(clippy::unnecessary_wraps, reason = "serde's default for an Option field")]
+/// The usage percents a usage brake (`slowNearLimitPercent`, `pauseNearLimitPercent`) may be set to, in steps of
+/// [`BRAKE_STEP`].
+pub const BRAKE_PERCENTS: std::ops::RangeInclusive<u8> = 50..=95;
+/// A usage brake's percent is a multiple of this: the apps step by it.
+pub const BRAKE_STEP: u8 = 5;
+/// Where Slow down near usage limit starts unless the user moved it.
+pub const DEFAULT_SLOW_PERCENT: u8 = 75;
+/// Where Pause bot-to-bot work near usage limit starts unless the user moved it: later than the slowing, since a
+/// weekly window can sit past 75% for days.
+pub const DEFAULT_PAUSE_PERCENT: u8 = 90;
+
+fn default_slow_percent() -> u8 {
+    DEFAULT_SLOW_PERCENT
+}
+
+fn default_pause_percent() -> u8 {
+    DEFAULT_PAUSE_PERCENT
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "serde `default` fn: returns the `Option` field's type")]
 fn default_max_threads() -> Option<u8> {
     Some(DEFAULT_THREADS)
 }
@@ -289,6 +324,12 @@ impl BotConfig {
         self.is_thread() && is_room_id(&self.id)
     }
 
+    /// A thread whose cards go to its bot's chat, where only a press answers them: every thread but a plan thread,
+    /// which is a conversation with the user of its own (its cards stay in it and take typed answers, as a chat's).
+    pub fn cards_in_chat(&self) -> bool {
+        self.is_thread() && !self.plan
+    }
+
     /// A thread of the bot's box, on a task: a thread that isn't a group reply thread.
     pub fn in_box(&self) -> bool {
         self.is_thread() && !self.is_room()
@@ -306,7 +347,7 @@ impl BotConfig {
         Self { id: self.owner().to_owned(), thread_of: None, ..self.clone() }
     }
 
-    /// The steps the bot runs besides its own agent: its fallbacks and, in Advisor mode, its threads' agent and theirs.
+    /// The steps the bot runs besides its own agent: its fallbacks and, with Thread settings on, its threads' agent and theirs.
     pub fn fallback_steps(&self) -> impl Iterator<Item = &Fallback> {
         self.fallbacks.iter().chain(&self.thread_agent).chain(&self.thread_fallbacks)
     }
@@ -455,13 +496,5 @@ mod tests {
         assert!(saved["maxThreads"].is_null() && saved.get("maxThreads").is_some(), "kept as null, never left out");
         assert_eq!(serde_json::from_value::<BotConfig>(saved).expect("a bot").max_threads, None, "round trip");
         assert_eq!(bot(serde_json::json!({"maxThreads": 5})).max_threads, Some(5));
-    }
-
-    #[test]
-    fn permission_wire_values_round_trip() {
-        let p: Permission = serde_json::from_str("\"auto\"").unwrap();
-        assert_eq!(p, Permission::Auto);
-        assert_eq!(serde_json::to_string(&Permission::Ask).unwrap(), "\"ask\"");
-        assert!(serde_json::from_str::<Permission>("\"yolo\"").is_err(), "unknown modes are rejected at the boundary");
     }
 }
