@@ -394,15 +394,6 @@
   flex: 1 1 120px;
   min-width: 70px;
   height: 6px;
-  border-radius: 3px;
-  background: rgba(var(--text-rgb), 0.1);
-  overflow: hidden;
-}
-.pi-phase-fill {
-  height: 100%;
-  border-radius: 3px;
-  background: rgb(52, 199, 89);
-  transition: width 0.2s ease;
 }
 .pi-chips {
   display: flex;

@@ -1,3 +1,4 @@
+import { ProgressBar } from '../../components/Controls'
 import { useTr } from '../../lib/use-language'
 import { fmtDuration, fmtSpan, phaseStats } from './pi-watch'
 import type { PiTask } from './types'
@@ -17,9 +18,7 @@ export function PiStatus({ task, now }: { task: PiTask; now: number }) {
         <div className="pi-phases">
           <div className="pi-phases-head">
             <span className="pi-label">{tr('Phases')} <b>{stats.done}/{stats.total}</b></span>
-            <div className="pi-phase-track" role="progressbar" aria-valuemin={0} aria-valuemax={stats.total} aria-valuenow={stats.done}>
-              <div className="pi-phase-fill" style={{ width: `${(stats.done / stats.total) * 100}%` }} />
-            </div>
+            <ProgressBar value={stats.done / stats.total} label={tr('Phases')} fill="rgb(52, 199, 89)" className="pi-phase-track" />
             <span className="pi-muted">{stats.left} {tr('left')}</span>
             {stats.current ? <span className="pi-label">{tr('current')} <b>{stats.current}</b></span> : null}
             {stats.elapsed ? <span className="pi-muted">{tr(live ? 'elapsed' : 'took')} {fmtDuration(stats.elapsed)}</span> : null}

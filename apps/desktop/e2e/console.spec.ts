@@ -7,7 +7,7 @@ test('the agent console shows agents, processes and the restore service', async 
   try {
     if (await page.getByRole('dialog').count()) {
       await page.keyboard.press('Escape')
-      await page.waitForTimeout(400)
+      await expect(page.getByRole('dialog')).toHaveCount(0)
     }
     await page.locator('[data-console]').click()
     await expect(page.getByRole('tablist').first()).toBeVisible()
