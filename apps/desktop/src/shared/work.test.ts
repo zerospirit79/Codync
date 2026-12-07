@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { draftOf, normalizeBot, type Entry } from './models.ts'
-import { contextLine, contextPercent, normalizeReplyThreads, planLine, replyLine, threadsOfStep, threadsStep, UNLIMITED_STEP, wireMaxThreads, withLastChoice } from './work.ts'
-import { agentOf, backgroundLabel, threadSections, NO_BOT_GROUP, botStatusGroup, canCutIn, canRetry, waitsForUsage, capsuleLabel, gitState, givesWay, taskLine, normalizeWork, outsideStatus, worksOutside, pendingAsks, pendingCards, readOnlyReason, rosterLine, summaryLine, threadEntries, threadFallback, waitText, whereLine, wherePath, workCounts, workSections, workStatusWord, type ThreadGrouping, type WorkTask, type WorkStatus, startedByLine } from './work.ts'
+import { contextLine, contextPercent, normalizeGroupChats, planLine, groupChatLine, threadsOfStep, threadsStep, UNLIMITED_STEP, wireMaxThreads, withLastChoice } from './work.ts'
+import { agentOf, backgroundLabel, threadSections, NO_BOT_GROUP, botStatusGroup, canCutIn, canRetry, waitsForUsage, capsuleLabel, gitState, givesWay, taskLine, normalizeWork, outsideStatus, worksOutside, pendingAsks, pendingCards, readOnlyReason, rosterLine, showsThreads, summaryLine, threadEntries, threadFallback, waitText, whereLine, wherePath, workCounts, workSections, workStatusWord, type ThreadGrouping, type WorkTask, type WorkStatus, startedByLine, groupLine } from './work.ts'
 
 const same = (text: string) => text
 const task = (id: string, status: WorkStatus = 'working', change: Partial<WorkTask> = {}): WorkTask => ({
@@ -216,6 +216,17 @@ test('the timeline groups tasks into Threads, the Event box and Recent, each in 
   assert.deepEqual(workSections([], null), { threads: [], outside: [], inUse: 0, atOnce: 3, free: 3, box: [], recent: [] }, 'a host that names no ceiling counts 3')
 })
 
+test('Threads show with work or a group chat, and a row to show', () => {
+  const mine = [task('u', 'working', { seat: false })]
+  const waiting = [task('w', 'waiting')]
+  assert.equal(showsThreads(workSections([], 3), false), false, 'an idle bot has no Threads')
+  assert.equal(showsThreads(workSections([], 3), true), true, 'a group chat alone shows them')
+  assert.equal(showsThreads(workSections([], 'unlimited'), true), true)
+  assert.equal(showsThreads(workSections(mine, 'unlimited'), false), true, 'a thread outside the limit alone')
+  assert.equal(showsThreads(workSections(waiting, 'unlimited'), false), false, 'no row to show')
+  assert.equal(showsThreads(workSections(waiting, 2), false), true, 'its free seats')
+})
+
 test('threads that take no seat are listed outside the limit, the seated ones in Threads', () => {
   const work = [task('b', 'working', { seat: true }), task('u', 'working', { seat: false }), task('m', 'needsYou', { seat: false }), task('q', 'waiting', { seat: false }), task('d', 'done', { seat: false })]
   const sections = workSections(work, 3)
@@ -224,13 +235,13 @@ test('threads that take no seat are listed outside the limit, the seated ones in
   assert.deepEqual([sections.inUse, sections.free], [1, 2], 'they leave the seats free')
 })
 
-test('reply threads keep the rows this app can read, and say what they do', () => {
-  const rows = normalizeReplyThreads([{ group: 'g1', status: 'working', activity: 'Reading', startedAt: 5 }, { group: 'g2', status: 'needsYou' }, { group: 'g3', status: 'paused' }, { status: 'working' }, null])
+test('group chats keep the rows this app can read, and say what they do', () => {
+  const rows = normalizeGroupChats([{ group: 'g1', status: 'working', activity: 'Reading', startedAt: 5 }, { group: 'g2', status: 'needsYou' }, { group: 'g3', status: 'paused' }, { status: 'working' }, null])
   assert.deepEqual(rows, [{ group: 'g1', status: 'working', activity: 'Reading', startedAt: 5 }, { group: 'g2', status: 'needsYou', activity: '', startedAt: null }], 'a newer status and a row without its group are left out')
-  assert.deepEqual(normalizeReplyThreads(undefined), [], 'none from an older host')
+  assert.deepEqual(normalizeGroupChats(undefined), [], 'none from an older host')
   const tr = (text: string) => `«${text}»`
-  assert.deepEqual(rows.map((r) => replyLine(r, tr)), ['«Reading»', '«Needs you»'])
-  assert.equal(replyLine({ ...rows[0], activity: '' }, tr), '«Replying in the group»')
+  assert.deepEqual(rows.map((r) => groupChatLine(r, tr)), ['«Reading»', '«Needs you»'])
+  assert.equal(groupChatLine({ ...rows[0], activity: '' }, tr), '«Replying in the group»')
 })
 
 test('the seats in use are what the host says', () => {
@@ -429,11 +440,12 @@ test('a task that needs the user is asked what its card in the chat asks', () =>
     // A sign-in that holds the task's message, then an approval its running turn now waits on.
     { ...card('e11', { task: 'i11', connectionRequest: { kind: 'agent', status: 'pending', title: 'Kimi Code', entryIds: ['m11'] } }), kind: 'notice' },
     card('e12', { status: 'pending', title: 'npm run build', task: 'i11' }),
+    card('e13', { status: 'pending', title: 'mcp__github__create_pull_request', task: 'i13', tool: { server: 'github', name: 'create_pull_request', title: 'GitHub · Create pull request', icon: 'mcp' } }),
   ]
   const asks = pendingAsks(chat, (text) => (text === 'Needs {agent} sign-in' ? '需要登入 {agent}' : text))
   assert.deepEqual(
     [...asks],
-    [['i1', 'npm test'], ['i5', 'Which branch?'], ['i7', '需要登入 Kimi Code'], ['i9', '需要登入 Kimi Code'], ['i11', 'npm run build']],
+    [['i1', 'npm test'], ['i5', 'Which branch?'], ['i7', '需要登入 Kimi Code'], ['i9', '需要登入 Kimi Code'], ['i11', 'npm run build'], ['i13', 'GitHub · Create pull request']],
     'an approval\'s title, a choice\'s question, the agent a sign-in waits on (the one whose card sends the work again)',
   )
   // The row opens the card it reads.
@@ -539,6 +551,18 @@ test('a thread an outside app started names it, and an older host says nothing',
   assert.equal(mine?.startedBy, 'Laptop agent')
   assert.equal(startedByLine(mine!, (t) => t), 'Started by Laptop agent (MCP)')
   assert.equal(startedByLine(other!, (t) => t), null)
+})
+
+test('a task a bot started in a group chat names the group, and one without a readable group says nothing', () => {
+  const [fromGroup, plain, broken] = normalizeWork([
+    { id: 'a', status: 'working', group: { id: 'g1', name: 'Launch crew' } },
+    { id: 'b', status: 'done' },
+    { id: 'c', status: 'done', group: { name: 'No id' } },
+  ])
+  assert.deepEqual(fromGroup?.group, { id: 'g1', name: 'Launch crew' })
+  assert.equal(groupLine(fromGroup!, (t) => (t === 'From group {name}' ? '來自群組 {name}' : t)), '來自群組 Launch crew')
+  assert.equal(groupLine(plain!, (t) => t), null)
+  assert.equal(broken?.group, undefined)
 })
 
 test("a thread's context reads as sent, one without a window or unreadable is left out, and says its tokens", () => {

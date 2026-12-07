@@ -1,11 +1,12 @@
 //! A bot as the host sends it (`Bot::parse`), and the models its agent offers.
 
 use crate::hub::Dot;
-use crate::store::Badge;
+use crate::store::{Badge, Limit, LimitKey, Scale};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+use crate::agent::bot::CommandSource;
 use crate::agent::fallback::Reason;
 
 use super::model::{Mark, Status};
@@ -30,6 +31,7 @@ pub struct AgentCommand {
     pub about: String,
     /// One of the agent's skills the host hands over by file: it counts later in a message too.
     pub skill: bool,
+    pub source: CommandSource,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +79,19 @@ pub struct Bot {
     pub created_at: i64,
     /// The harness's own memory beside Codync's; `None` where the screen says nothing about it.
     pub harness_memory: Option<OwnMemory>,
+    /// Codync's own memory, which the user may turn off beside the harness's.
+    pub codync_memory: bool,
+    /// Memory keeps what the user says about themselves, not only the work.
+    pub remember_person: bool,
+    /// What the bot keeps about the user, as its switch and its memories make it (`chat::memory::person`).
+    pub remembering_person: bool,
+    /// Dreaming's own agent (`None`: the bot's), its model rule and models per agent, quiet minutes and messages a
+    /// run (`None`: the host's defaults).
+    pub dream_agent: Option<crate::store::Fallback>,
+    pub dream_model_rule: crate::store::DreamModelRule,
+    pub dream_models: BTreeMap<String, String>,
+    pub dream_idle_minutes: Option<u64>,
+    pub dream_batch: Option<u64>,
     /// When Codync summarizes its chat; `None` where it doesn't.
     pub compaction: Option<codync_mem::compaction::Threshold>,
     /// The sizes it may take; `None` until the agent has told its window.
@@ -131,8 +146,8 @@ pub struct Bot {
     pub work: Vec<WorkTask>,
     /// The most threads it runs at once; `None` from a host before the box.
     pub max_threads: Option<work::Threads>,
-    /// Its group reply threads at work, oldest first: threads outside its box and seats.
-    pub reply_threads: Vec<work::ReplyThread>,
+    /// Its group chats at work, oldest first: threads outside its box and seats.
+    pub group_chats: Vec<work::GroupChat>,
     /// How it stands outside its chat (`bot.outside.status`); `None` from a host before it.
     pub outside: Option<Status>,
     /// A thread that starts beside another in the same git repository gets a worktree of its own; `None` from a host
@@ -142,6 +157,8 @@ pub struct Bot {
     pub slow_near_limit: Option<Brake>,
     /// Bot-to-bot work without the user pauses near the usage limit (`pauseNearLimit`); `None` from a host without it.
     pub pause_near_limit: Option<Brake>,
+    /// Its limits on runaway work (`limits`): those the host has (a group's too); empty from a host before them.
+    pub limits: BTreeMap<LimitKey, Limit>,
     /// Its folder is in a git repository: where `thread_worktrees` matters.
     pub git_repo: bool,
     /// The host can run git; true from a host that doesn't say.
@@ -267,15 +284,6 @@ impl Bot {
         })
     }
 
-    /// What picking `/fast` does, or why Fast mode isn't in effect.
-    pub fn fast_detail(&self) -> String {
-        match self.fast_refusal() {
-            Some(why) => why,
-            None if self.fast_mode => "Turn off and return to standard speed".to_owned(),
-            None => "Turn on for faster replies and more usage".to_owned(),
-        }
-    }
-
     /// Where it works: its default project, else (None) its own folder, else (an older host) its project folder.
     pub fn work_folder(&self) -> Option<&str> {
         match self.projects.first() {
@@ -335,6 +343,14 @@ impl Bot {
                 .as_bool()
                 .map(OwnMemory::Switch)
                 .or_else(|| (v["harnessMemoryShared"] == true).then_some(OwnMemory::Shared)),
+            codync_memory: v["codyncMemory"].as_bool().unwrap_or(true),
+            remember_person: v["rememberPerson"].as_bool().unwrap_or(true),
+            remembering_person: v["rememberingPerson"].as_bool().or(v["rememberPerson"].as_bool()).unwrap_or(true),
+            dream_agent: serde_json::from_value(v["dreamAgent"].clone()).ok().flatten(),
+            dream_model_rule: serde_json::from_value(v["dreamModelRule"].clone()).unwrap_or_default(),
+            dream_models: serde_json::from_value(v["dreamModels"].clone()).unwrap_or_default(),
+            dream_idle_minutes: v["dreamIdleMinutes"].as_u64(),
+            dream_batch: v["dreamBatch"].as_u64(),
             compaction: serde_json::from_value(v["compaction"].clone()).ok().flatten(),
             compaction_sizes: serde_json::from_value(v["compactionTokens"].clone()).ok().flatten(),
             agent_compact_size: v["agentCompactSize"].as_u64(),
@@ -362,10 +378,14 @@ impl Bot {
                 .filter_map(|c| {
                     // What it says it does, else what it takes after its name, as the other apps show.
                     let about = c["description"].as_str().filter(|d| !d.is_empty()).or(c["hint"].as_str());
+                    let skill = c["skill"].as_bool().unwrap_or(false);
+                    // A host older than `source` sends none.
+                    let fallback = if skill { CommandSource::Skill } else { CommandSource::Command };
                     Some(AgentCommand {
                         name: c["name"].as_str()?.to_owned(),
                         about: about.unwrap_or_default().to_owned(),
-                        skill: c["skill"].as_bool().unwrap_or(false),
+                        skill,
+                        source: CommandSource::deserialize(&c["source"]).unwrap_or(fallback),
                     })
                 })
                 .collect(),
@@ -383,10 +403,11 @@ impl Bot {
             working_chat: v["workingChat"].as_str().map(str::to_owned),
             work: WorkTask::list(&v["work"]),
             max_threads: work::Threads::parse(v.get("maxThreads")),
-            reply_threads: work::ReplyThread::list(&v["replyThreads"]),
+            group_chats: work::GroupChat::list(&v["groupChats"]),
             thread_worktrees: v["threadWorktrees"].as_bool(),
             slow_near_limit: Brake::parse(v, "slowNearLimit"),
             pause_near_limit: Brake::parse(v, "pauseNearLimit"),
+            limits: parse_limits(&v["limits"]),
             git_repo: v["gitRepo"] == true,
             git_installed: v["gitInstalled"] != false,
             projects: strs(&v["projects"]),
@@ -498,6 +519,30 @@ impl Brake {
         let (range, step) = (crate::store::BRAKE_PERCENTS, crate::store::BRAKE_STEP);
         let step = |p: u8| if d < 0 { p.saturating_sub(step) } else { p.saturating_add(step) };
         Self { percent: self.percent.map(|p| step(p).clamp(*range.start(), *range.end())), ..self }
+    }
+}
+
+/// A bot's `limits`: each one the host sends that this TUI knows.
+fn parse_limits(v: &Value) -> BTreeMap<LimitKey, Limit> {
+    let known = |(key, limit): (&String, &Value)| {
+        Some((LimitKey::from_wire(key)?, serde_json::from_value(limit.clone()).ok()?))
+    };
+    v.as_object().into_iter().flatten().filter_map(known).collect()
+}
+
+/// `limit` a step of `scale` up or down, within it.
+#[must_use]
+fn stepped(scale: Scale, limit: Limit, d: isize) -> Limit {
+    let at = if d < 0 { limit.at.saturating_sub(scale.step) } else { limit.at.saturating_add(scale.step) };
+    Limit { at: at.clamp(scale.min, scale.max), ..limit }
+}
+
+/// A key on a limit's row: `toggle` turns it on or off, otherwise `d` steps its number while it's on.
+pub fn pressed(scale: Scale, limit: Limit, toggle: bool, d: isize) -> Limit {
+    match (toggle, limit.on) {
+        (true, _) => Limit { on: !limit.on, ..limit },
+        (false, true) => stepped(scale, limit, d),
+        (false, false) => limit,
     }
 }
 

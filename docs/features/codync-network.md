@@ -4,7 +4,8 @@ The user's computers join private networks, and a bot on one messages a bot on a
 computer already do ([bot collaboration](bot-collaboration.md)). A computer can be in several networks (`home`,
 `work`), each kept apart ([several networks](#several-networks)). The network is the `codync-network` crate
 (`host/crates/network`, its own [README](../../host/crates/network/README.md)): peer to peer over QUIC
-([iroh](https://iroh.computer)), with no Codync server involved. It is off until the user creates or joins a network.
+([iroh](https://iroh.computer)), with no Codync server involved. Two computers agree on the hybrid post-quantum key
+exchange `X25519MLKEM768` (a computer on a host from before 2.58.1 falls back to classical X25519 with it). It is off until the user creates or joins a network.
 Why it is built this way, the options weighed and what comes next: [design](../design/codync-network.md).
 
 ## Set it up
@@ -39,6 +40,15 @@ once, in this computer's card, with one rules list per computer in it ("Who may 
 on its own host); an SSH computer's own section lists only the networks this one isn't in, without Create or Join.
 Once added, the bots on both computers may message each other (no rules = everyone in the network): adding a
 computer is the permission.
+
+The account's Codync Cloud computers are listed there too, with the same **Add to the network** button (they never
+join on their own). A cloud computer takes `network*` calls only at itself, so the invite goes another way: this
+computer's host (`networkInviteCloud`, loopback only) makes it, seals it with the network's connector to the cloud
+computer's box key (`crypto::seal_invite`, bound to its computer id) and hands it to the Codync cloud
+(`POST /v1/host/network-invites`), which can't read it and only gives it to that computer in its
+`/v1/host/state` (`networkInvites`). The cloud computer opens it, joins (`remote::network_invites`), and says how it went
+(`POST /v1/host/network-invites/{id}`); the invite is dropped then (or once it expires after an hour), so the button
+works again. The invite is never logged.
 
 The iPhone and Android apps read the network from the event stream's hello and through `networkView` (allowed for
 paired devices over the encrypted channel): the computers with their roles, presence and offered bots, and whether
@@ -245,8 +255,9 @@ that was off learns of a removal.
   inbox socket and token Claude Code gives its own children (`codync_network::post_to_own_claude_session`): an idle
   session starts a turn on it. A message written mid-turn didn't reach the turn in testing, so it waits for idle.
   Claude Code itself frames it as from "another Claude session" with its own rules against escalation. Confirmed
-  (`told`, `push`) only once written. A session is woken at most `WAKES_PER_HOUR` (12) times an hour, so two
-  sessions answering each other can't keep each other working unattended; a wake counts once confirmed, and past that the session isn't woken
+  (`told`, `push`) only once written. With the computer's **Limit session wake-ups** on (the Network page's Limits card, `sessionWakes`, off by default,
+  12 an hour unless moved: [usage brakes](usage-limits.md#usage-brakes)), a session is woken at most that many times
+  an hour, so two sessions answering each other can't keep each other working unattended; a wake counts once confirmed, and past that the session isn't woken
   again until the hour's count frees up, or it reads them with `check_inbox` itself (`wake_limited` once per held letter). Never for a bot's agent (`CODYNC_BOT`). Its tier is `push` from its first wait; a tier only rises.
 - A Codync bot's agent runs with `CODYNC_BOT` set, so a user-scope `codync` server it loads refuses its calls
   (the bot has its team tools).

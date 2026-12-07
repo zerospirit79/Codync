@@ -1,9 +1,9 @@
 import { test, expect } from '@playwright/test'
-import { api, attach, claudeStatusline, openPage, withPrefs, workBot } from './sandbox.ts'
+import { api, attach, claudeStatusline, openPage, withPrefs, withUsageShown, workBot } from './sandbox.ts'
 
 type Work = { bot: { work: { id: string; title: string; status: string; plan?: { id: string; percent: number } }[] } }
 
-test("a thread's ring in the window's bar shows its account's plan, the week until another window nears its limit, and one without a reading shows none", async ({}, info) => {
+test("a thread's ring in the window's bar shows its account's plan, the week until another window nears its limit, opens Usage on a click, and one without a reading shows none", async ({}, info) => {
   test.setTimeout(120_000)
   const { browser, page } = await attach()
   const name = `Usage ring e2e ${Date.now()}`
@@ -11,6 +11,8 @@ test("a thread's ring in the window's bar shows its account's plan, the week unt
   const task = 'Refactor the store'
   const quiet = 'Write the notes'
   const restore = await withPrefs(page, { listHidden: false, threadsGroup: 'bot' })
+  // The rings read Claude Code's plan only while the Usage page shows it, whatever another spec left chosen.
+  const restoreUsage = await withUsageShown(page, 'claude', true)
   const bots: string[] = []
   try {
     // A bot on Claude Code (the scripted agent standing in), whose plan the status line reads; one on a custom agent,
@@ -35,6 +37,19 @@ test("a thread's ring in the window's bar shows its account's plan, the week unt
     await expect(ring).toHaveAttribute('title', 'Weekly · 42% used\nContext 88% full · 176k of 200k tokens')
     await expect(ring).toHaveAttribute('data-level', 'low')
 
+    // A click opens Usage, the phones' sheet: every window of the plan, then how full the conversation is; Escape closes it.
+    await ring.click()
+    const usage = page.getByRole('dialog', { name: 'Usage' })
+    await expect(usage.getByTestId('thread-usage-plan')).toContainText('Claude Code plan')
+    await expect(usage.getByTestId('thread-usage-plan')).toContainText('Weekly')
+    await expect(usage.getByTestId('thread-usage-plan')).toContainText('42%')
+    await expect(usage.getByTestId('thread-usage-plan')).toContainText('12%')
+    await expect(usage.getByTestId('thread-usage-context')).toContainText('88% full')
+    await expect(usage.getByTestId('thread-usage-context')).toContainText('176k of 200k tokens')
+    await page.screenshot({ path: info.outputPath('thread-usage-panel.png') })
+    await page.keyboard.press('Escape')
+    await expect(usage).toHaveCount(0)
+
     // The five-hour window past the guard's 75% and fuller than the week: it is what stops the thread next.
     await claudeStatusline(91, 42)
     await expect(ring).toHaveText('91')
@@ -51,8 +66,12 @@ test("a thread's ring in the window's bar shows its account's plan, the week unt
     await expect(page.locator('.window-bar-title')).toContainText(quiet)
     await expect(ring).toHaveCount(0)
   } finally {
+    // The sandbox reads no plan of its own (`npm run dev -- --cdp`), so the full one posted above would stay: a low one
+    // keeps later specs' Claude Code bots off the usage guard.
+    await claudeStatusline(5, 5).catch(() => {})
     await page.emulateMedia({ colorScheme: null }).catch(() => {})
     await restore()
+    await restoreUsage().catch(() => {})
     for (const botId of bots) await api(page, 'deleteBot', { botId }).catch(() => {})
     await browser.close()
   }

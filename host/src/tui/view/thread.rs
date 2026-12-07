@@ -17,7 +17,7 @@ use super::queue::{QueueKeys, queued_rows};
 use super::set_cursor;
 use super::style::theme;
 use super::time::elapsed;
-use super::trace::push_nested;
+use super::trace::{push_nested, thread_user_step};
 use super::transcript::shared_entry_lines;
 use super::work::{mark, pull_style, standing};
 use crate::chat::work::pull::{Checks, Pull, State};
@@ -262,6 +262,9 @@ pub(super) fn thread_details(buf: &mut Buffer, area: Rect, app: &App, s: &Thread
                 secondary,
             ));
         }
+        if let Some(group) = &task.from_group {
+            line.push(Span::styled(format!(" · {}", fill(&tr("From group {name}"), &[("name", group)])), secondary));
+        }
         // Its pull request's number in its state's color, then the state and checks.
         if let Some(pr) = s.pr(Some(task)) {
             let (number, state) = pull_words(pr);
@@ -412,6 +415,11 @@ fn detail_lines(app: &App, s: &ThreadSheet, width: usize) -> (Vec<Line<'static>>
             told(&mut out, e, width, s.full);
         } else if e.queued() {
             // The user's message that waits for its turn: over the composer, not here.
+        } else if e.kind == Kind::User
+            && let Some(b) = app.bots.get(&s.bot)
+        {
+            from_chat(&mut out, e, width, s.full);
+            out.push(thread_user_step(app, b, e, depth, width));
         } else {
             from_chat(&mut out, e, width, s.full);
             push_nested(&mut out, app, e, depth, width, s.full);
@@ -621,6 +629,8 @@ mod tests {
             {"id": "j", "title": "Docs", "status": "working", "thread": "thread-2"},
             {"id": "m", "title": "Build", "status": "working", "thread": "thread-5",
                 "startedBy": {"label": "Editor", "client": "c", "level": "ask"}},
+            {"id": "g", "title": "Ship", "status": "working", "thread": "thread-6",
+                "group": {"id": "grp", "name": "Crew"}},
             {"id": "k", "title": "Far", "status": "working", "thread": "thread-3",
                 "folder": format!("/private/tmp/{}/gitrepo", "x".repeat(120))},
             {"id": "o", "title": "Alone", "status": "working", "thread": "thread-4",
@@ -636,6 +646,7 @@ mod tests {
         assert_eq!(heading("i"), "◷ Working · ⎇ codync/fix-login");
         assert_eq!(heading("j"), "◷ Working", "a host that names no folder");
         assert_eq!(heading("m"), "◷ Working · Started by Editor (MCP)", "the outside app that started it");
+        assert_eq!(heading("g"), "◷ Working · From group Crew", "the group chat it was started from");
         assert_eq!(heading("o"), "◷ Working · Own folder", "the folder Codync made, not its path");
         let far = heading("k");
         assert!(

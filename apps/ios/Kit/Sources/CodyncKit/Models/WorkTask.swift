@@ -142,6 +142,17 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
         public init(label: String) { self.label = label }
     }
 
+    /// The group chat a member bot started it from (`add_task` in its reply there); only its name shows.
+    public struct FromGroup: Codable, Hashable, Sendable {
+        public var id: String
+        public var name: String
+
+        public init(id: String, name: String) {
+            self.id = id
+            self.name = name
+        }
+    }
+
     /// Who started it: the user (a thread started with a bot or without one), or its bot (its own task, a routine's
     /// run, another bot's request). Only the user's notify.
     public enum ThreadOrigin: String, Codable, Sendable { case user, bot }
@@ -250,6 +261,8 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
     public var runsOnLogin: String?
     /// The outside app that started it over MCP (docs/features/mcp-access.md); nil for the user's own, and from an older host.
     public var startedBy: StartedBy?
+    /// The group chat its bot started it from; nil for any other, and from an older host.
+    public var group: FromGroup?
     /// The model its thread runs on with its settings, or the one it will start on (`setThreadModel` switches it); nil
     /// from a host before `threadModel`.
     public var model: ThreadSetup.Model?
@@ -309,6 +322,8 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
     public var hold: PlanHold?
     /// A plan's start card is open (its status then reads `needsYou`).
     public var startCard: Bool
+    /// A plan whose turn ended with no work started from it yet: still open, never done (the host's `planOpen`).
+    public var planOpen: Bool
 
     /// Its thread on a fallback, for its message box's ↪, dot and status row, and its row's ↪; nil on the head.
     public var fallbackRun: FallbackRun? {
@@ -332,11 +347,11 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
     public init(id: String, title: String, status: Status, activity: String = "", thread: String? = nil, wait: Wait? = nil,
                 cutIn: Bool = false, createdAt: Int64 = 0, startedAt: Int64? = nil, endedAt: Int64? = nil, result: String = "",
                 source: Source? = nil, worktree: Worktree? = nil, talk: Bool = false, talkFiles: Bool = false, folder: String? = nil, ownFolder: Bool = false, seat: Bool? = nil, agent: String? = nil, runsOn: String? = nil,
-                startedBy: StartedBy? = nil, model: ThreadSetup.Model? = nil, loginProfile: String? = nil, background: [BackgroundTask] = [], pr: PullRequest? = nil,
+                startedBy: StartedBy? = nil, group: FromGroup? = nil, model: ThreadSetup.Model? = nil, loginProfile: String? = nil, background: [BackgroundTask] = [], pr: PullRequest? = nil,
                 context: Context? = nil, origin: ThreadOrigin? = nil, dot: NotificationDot? = nil, pinned: Bool = false,
                 fallback: Fallback? = nil, phase: Phase? = nil, awaiting: Awaiting? = nil, kind: Kind = .work,
                 planDoc: PlanVersion? = nil, started: [String] = [], fromPlan: FromPlan? = nil, hold: PlanHold? = nil,
-                startCard: Bool = false) {
+                startCard: Bool = false, planOpen: Bool = false) {
         self.id = id
         self.title = title
         self.status = status
@@ -358,6 +373,7 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
         self.agent = agent
         self.runsOn = runsOn
         self.startedBy = startedBy
+        self.group = group
         self.model = model
         self.loginProfile = loginProfile
         self.background = background
@@ -375,6 +391,7 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
         self.fromPlan = fromPlan
         self.hold = hold
         self.startCard = startCard
+        self.planOpen = planOpen
     }
 
     /// Lenient, but for what says which task it is and where it stands: one without an id, or with a status this
@@ -385,8 +402,7 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
         title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
         status = try c.decode(Status.self, forKey: .status)
         activity = (try? c.decodeIfPresent(String.self, forKey: .activity)) ?? ""
-        // Hosts before 2.51.0 (`task`): goes when minHost reaches 2.51.0.
-        thread = (try? c.decodeIfPresent(String.self, forKey: .thread)) ?? OldHostWire.value(String.self, "task", from: decoder)
+        thread = try? c.decodeIfPresent(String.self, forKey: .thread)
         wait = try? c.decodeIfPresent(Wait.self, forKey: .wait)
         cutIn = (try? c.decodeIfPresent(Bool.self, forKey: .cutIn)) ?? false
         createdAt = (try? c.decodeIfPresent(Int64.self, forKey: .createdAt)) ?? 0
@@ -404,6 +420,8 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
         runsOn = (try? c.decodeIfPresent(String.self, forKey: .runsOn)).flatMap { $0.isEmpty ? nil : $0 }
         runsOnLogin = (try? c.decodeIfPresent(String.self, forKey: .runsOnLogin)).flatMap { $0.isEmpty ? nil : $0 }
         startedBy = (try? c.decodeIfPresent(StartedBy.self, forKey: .startedBy)).flatMap { $0?.label.isEmpty == false ? $0 : nil }
+        // One without a name (or that doesn't read) says nothing rather than failing the row.
+        group = (try? c.decodeIfPresent(FromGroup.self, forKey: .group)).flatMap { $0?.name.isEmpty == false ? $0 : nil }
         model = try? c.decodeIfPresent(ThreadSetup.Model.self, forKey: .model)
         loginProfile = (try? c.decodeIfPresent(String.self, forKey: .loginProfile)).flatMap { $0.isEmpty ? nil : $0 }
         background = (try? c.decodeIfPresent([Lenient<BackgroundTask>].self, forKey: .background))?.compactMap(\.value) ?? []
@@ -425,6 +443,7 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
         fromPlan = (try? c.decodeIfPresent(FromPlan.self, forKey: .fromPlan)).flatMap { $0 }
         hold = (try? c.decodeIfPresent(PlanHold.self, forKey: .hold)).flatMap { $0 }
         startCard = (try? c.decodeIfPresent(Bool.self, forKey: .startCard)).flatMap { $0 } ?? false
+        planOpen = (try? c.decodeIfPresent(Bool.self, forKey: .planOpen)).flatMap { $0 } ?? false
     }
 
     /// The capsule over its thread's composer while its agent runs work in the background: what the one piece does,
@@ -440,6 +459,9 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
     /// The user may rename it: the bot's own work and the threads the user started, not a routine's run or another
     /// bot's request, whose owner named it.
     public var canRename: Bool { source == nil }
+
+    /// It waits on a card in its bot's chat: it needs the user, but not only for a usage limit to reset, which has no card.
+    public var asksInChat: Bool { status == .needsYou && wait?.kind != .limitReset }
 
     /// It takes one of the bot's seats (`maxThreads`): the host's word, else a live task.
     public var takesSeat: Bool { seat ?? status.isLive }
@@ -498,6 +520,11 @@ public extension WorkTask {
         startedBy.map { L10n.fill(tr("Started by {name} (MCP)"), ["name": $0.label]) }
     }
 
+    /// The group chat its bot started it from, under the thread's title; nil for any other.
+    func groupLine(_ tr: (String) -> String = { L10n.tr($0) }) -> String? {
+        group.map { L10n.fill(tr("From group {name}"), ["name": $0.name]) }
+    }
+
     /// Why a waiting task waits.
     func waitLine(_ tr: (String) -> String = { L10n.tr($0) }) -> String {
         if cutIn { return tr("Was cut in on; starts again") }
@@ -515,7 +542,8 @@ public extension WorkTask {
 
     /// How an ended task ended: what it reported, else the status in words.
     func endLine(_ tr: (String) -> String = { L10n.tr($0) }) -> String {
-        status == .done || result.isEmpty ? tr(status.word) : result
+        if planOpen { return tr(Self.planOpenLine) }
+        return status == .done || result.isEmpty ? tr(status.word) : result
     }
 
     /// A task's second line: why it waits, what its thread does, or how it ended.
@@ -570,29 +598,32 @@ public enum WorkAction: String, Sendable {
     public var destructive: Bool { self == .stop || self == .drop }
 }
 
-/// A bot's tasks as its details list them: Threads (what needs the user, then what is worked on, in its seats),
-/// Outside the limit (the same, taking no seat), the event box (what waits), Recent.
+/// A bot's tasks as its details list them: Threads (what needs the user, then what is worked on, in its seats, then
+/// in a card of their own the same taking no seat), the event box (what waits), Recent.
 public struct WorkSections: Equatable, Sendable {
     public var needsYou: [WorkTask]
     public var working: [WorkTask]
     public var waiting: [WorkTask]
     public var recent: [WorkTask]
+    /// Plans not started yet: they stay in Threads' second card, after `live`'s rows, never in Recent.
+    public var openPlans: [WorkTask]
 
     /// Each group keeps the order the host sent.
     public init(_ tasks: [WorkTask]) {
         needsYou = tasks.filter { $0.status == .needsYou }
         working = tasks.filter { $0.status == .working }
         waiting = tasks.filter { $0.status == .waiting }
-        recent = tasks.filter(\.status.hasEnded)
+        recent = tasks.filter { $0.status.hasEnded && !$0.planOpen }
+        openPlans = tasks.filter(\.planOpen)
     }
 
     /// The tasks a thread has now: each has one of the bot's threads.
     public var live: [WorkTask] { needsYou + working }
-    /// The live tasks in the bot's seats, in `live`'s order: the Threads card.
+    /// The live tasks in the bot's seats, in `live`'s order: Threads' first card, with its free seats.
     public var seated: [WorkTask] { live.filter(\.takesSeat) }
     /// The live tasks that take no seat, as the host says (one the user or an outside app started), in `live`'s
-    /// order: the dashed Outside the limit card, with the bot's group reply threads.
-    public var outside: [WorkTask] { live.filter { !$0.takesSeat } }
+    /// order, then `openPlans`: Threads' second card, rows outside the limit, with the bot's group chats.
+    public var outside: [WorkTask] { live.filter { !$0.takesSeat } + openPlans }
     /// Nothing live or waiting: no capsule.
     public var isIdle: Bool { live.isEmpty && waiting.isEmpty }
     /// The one working task with nothing else going on: the capsule says what it does, and since when.
@@ -622,6 +653,12 @@ public struct WorkSections: Equatable, Sendable {
     public func canCutIn(maxThreads: ThreadLimit?) -> Bool {
         guard let first = waiting.first else { return false }
         return isFull(maxThreads: maxThreads) && !givingWay.isEmpty && ![.after, .usage, .limitReset].contains(first.wait?.kind)
+    }
+
+    /// Whether the details show Threads: while the bot has work or a group chat (`replying`), and only with a
+    /// row to show; threads that take no seat alone leave an unlimited bot no free row.
+    public func showsThreads(maxThreads: ThreadLimit?, replying: Bool) -> Bool {
+        (!isIdle || replying) && (!live.isEmpty || replying || free(maxThreads: maxThreads) > 0)
     }
 
     /// The Threads heading's `2 / 3`: the seats taken, of the most allowed (`2 / ∞` with no ceiling).
@@ -798,11 +835,12 @@ public struct TaskRef: Codable, Hashable, Sendable {
 }
 
 public extension Entry {
-    /// What a card asks: an approval's title, a choice's question, the agent a sign-in waits on.
+    /// What a card asks: an approval's tool sentence or title, a choice's question, the agent a sign-in waits on.
     var ask: String? {
         if let request = data.connectionRequest {
             return L10n.fill(L10n.tr("Needs {agent} sign-in"), ["agent": request.title])
         }
+        if let tool = data.tool, !tool.title.isEmpty { return L10n.tr(tool.title) }
         return data.title ?? data.question
     }
 

@@ -2,13 +2,13 @@ import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { draftOf, type Bot, type BotDraft } from '@shared/models'
 import { isTold } from '@shared/threads'
-import { agentOf, startedByLine, isLive, phaseWords, readOnlyReason, workStatusWord, type WorkTask } from '@shared/work'
+import { agentOf, groupLine, startedByLine, isLive, phaseWords, readOnlyReason, workStatusWord, type WorkTask } from '@shared/work'
 import { isPlan } from '@shared/plans'
 import { AgentIcon } from '../../components/AgentIcon'
 import { BotAvatar } from '../../components/Avatar'
 import { IconButton, Spinner } from '../../components/Controls'
 import { Sheet } from '../../components/Overlay'
-import { HStack, VStack } from '../../components/Stack'
+import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { prefs, usePref } from '../../lib/prefs'
 import { useTr } from '../../lib/use-language'
@@ -16,6 +16,7 @@ import { useScreenViewed } from '../../store/analytics'
 import type { ThreadRef } from '../../store/bot-store'
 import { useStore } from '../../store/context'
 import { BotTemplateView } from '../bots/BotTemplateView'
+import { InThread } from './CommandText'
 import { ArtifactView } from '../library/ArtifactView'
 import { WindowBarSlots } from '../WindowBar'
 import { closeView, PANEL_VIEWS, showView, type PanelPane as Pane } from '@shared/panel-layout'
@@ -187,29 +188,34 @@ export function ThreadChat({ bot, task, openChat }: { bot: Bot; task: WorkTask; 
 
   const ownFolder = bot.managedWorkspace && !task.worktree && task.folder === bot.cwd
   const agent = agentOf(task, bot) ?? bot.backend
-  const status = (
-    <HStack as="span" gap={6} className="window-bar-status">
-      <WorkDot mark={WORK_MARK[task.status]} />
-      <Text size="body" tone="secondary">{tr(workStatusWord(task.status))}</Text>
-      {task.startedAt !== null ? <Timer since={task.startedAt} until={task.endedAt ?? undefined} /> : null}
-      {startedByLine(task, tr) ? <Text size="caption" tone="tertiary">{startedByLine(task, tr)}</Text> : null}
-      {pr ? <PullChip pr={pr} /> : null}
-      {task.plan ? <UsageRing plan={task.plan} context={task.context} /> : null}
-      {plan && task.planDoc ? (
-        <button className="thread-option" title={tr('Plan')} aria-label={tr('Plan')} onClick={() => openPlan(null)}>
-          <Icon name="doc.text" size={11} />
-          <Text size="caption" tone="secondary" tabular>{`v${task.planDoc.version}`}</Text>
-        </button>
-      ) : null}
-    </HStack>
-  )
+  const fromGroup = groupLine(task, tr)
+  // What the thread is (its state, since when, who started it) leads; what a click reaches (its pull request, the plan
+  // usage ring, the plan) ends the row, as at the phones' top right.
+  const lead = <>
+    <WorkDot mark={WORK_MARK[task.status]} />
+    <Text size="body" tone="secondary">{tr(workStatusWord(task.status))}</Text>
+    {task.startedAt !== null ? <Timer since={task.startedAt} until={task.endedAt ?? undefined} /> : null}
+    {startedByLine(task, tr) ? <Text size="caption" tone="tertiary">{startedByLine(task, tr)}</Text> : null}
+    {fromGroup ? <Text size="caption" tone="tertiary">{fromGroup}</Text> : null}
+  </>
+  const trail = <>
+    {pr ? <PullChip pr={pr} /> : null}
+    {task.plan ? <UsageRing bot={bot} task={task} plan={task.plan} /> : null}
+    {plan && task.planDoc ? (
+      <button className="thread-option" title={tr('Plan')} aria-label={tr('Plan')} onClick={() => openPlan(null)}>
+        <Icon name="doc.text" size={11} />
+        <Text size="caption" tone="secondary" tabular>{`v${task.planDoc.version}`}</Text>
+      </button>
+    ) : null}
+  </>
   const planPanel = plan ? <PlanPanel botId={bot.id} task={task} version={planVersion} pick={setPlanVersion} /> : null
   return (
+    <InThread.Provider value>
     <div className="chat-view thread-chat" data-work-thread={task.id} ref={view}>
       {/* Covered by the panel, it leaves the keyboard's reach too. */}
       <div className="conversation" ref={root} inert={covered}>
         <div className="top-chrome">
-          <div className="top-fade" />
+          <div className="scroll-edge top top-fade" />
           {bar.title ? createPortal(<>
             <div className="title-pill" title={task.title}>
               <HStack as="span" gap={7} className="thread-title">
@@ -217,8 +223,14 @@ export function ThreadChat({ bot, task, openChat }: { bot: Bot; task: WorkTask; 
                 <Text size="body" weight="medium" tone="text" truncate>{task.title}</Text>
               </HStack>
             </div>
-            {status}
-          </>, bar.title) : <div className="thread-chat-status">{status}</div>}
+            <HStack as="span" gap={6} className="window-bar-status">{lead}{trail}</HStack>
+          </>, bar.title) : (
+            <HStack gap={6} className="thread-chat-status">
+              {lead}
+              <Spacer />
+              {trail}
+            </HStack>
+          )}
           <PlanLines task={task} work={bot.work} open={openTask} />
           {/* The bot's chat's buttons, in its order; a thread without a bot has no template and one pane, so only Maximize. */}
           {bar.end ? createPortal(<PanelBarButtons
@@ -242,7 +254,7 @@ export function ThreadChat({ bot, task, openChat }: { bot: Bot; task: WorkTask; 
           </>}
         />
         <div className="composer-dock" ref={dock}>
-          <div className="composer-fade" />
+          <div className="scroll-edge bottom composer-fade" />
           {artifactId ? null : (
             <>
               <BackgroundCapsule task={task} />
@@ -314,5 +326,6 @@ export function ThreadChat({ bot, task, openChat }: { bot: Bot; task: WorkTask; 
       <StopWorkDialog botId={bot.id} taskId={stopping ? task.id : null} onClose={() => setStopping(false)} />
       <RewindDialog target={rewinding} onClose={() => setRewinding(null)} />
     </div>
+    </InThread.Provider>
   )
 }

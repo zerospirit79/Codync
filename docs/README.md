@@ -13,6 +13,7 @@ Source review, a passing build, local integration tests and production acceptanc
 | Understand clients, host, cloud and data ownership | [Architecture](architecture/overview.md), [conversation runtime](architecture/conversation-runtime.md) |
 | Change who may reach a computer (sign-in, accounts, pairing) | [Connections and accounts](architecture/connections.md) |
 | Change how a bot's agent process survives a host restart | [Agent shim](architecture/agent-shim.md) |
+| Change how Claude Code or Codex is driven (stream-json, app-server, Codync's own ACP adapter) | [Native adapters](architecture/native-adapters.md) |
 | Understand how a bot's chat, threads, event box, seats, locks and reports fit together | [Bots, threads and work](architecture/conversation-runtime.md#bots-threads-and-work), then [work](features/work.md) |
 | Work on the macOS, Linux and Windows desktop app (Electron) | [Desktop app](architecture/desktop-app.md), [desktop styles](guides/desktop-styles.md) |
 | Build, install, restart and run checks | [Development](guides/development.md), [Codync Dev beside production](guides/dev-app.md), [build cache for new worktrees](guides/build-cache.md), [Xcode build cache](guides/xcode-build-cache.md) |
@@ -54,7 +55,7 @@ Source review, a passing build, local integration tests and production acceptanc
 - [MCP access](features/mcp-access.md) (outside apps start and follow threads, run routines and workflows, at a level the user picks)
 - [codync-network and cloud assistants: design](design/codync-network.md) (why iroh, connectors and relays, trust, addresses, quiet letters, the connector's choices, next steps)
 - [Context and memory](features/context-and-memory.md)
-- [Usage limits](features/usage-limits.md) (which agents show, how each one is read, and which can't be; the rule for brakes: off by default, in the bot's Usage limits section, adjustable)
+- [Usage limits](features/usage-limits.md) (which agents show, how each one is read, and which can't be; the rule for brakes: off by default, in the bot's Limits section, adjustable; every brake listed)
 - [Bot memory and compaction](design/bot-memory.md) (design; storage, gate and dreaming built, compaction to come)
 - [Bot memory research](design/bot-memory-research.md) (files vs. database, embeddings, open-source systems, harness instructions)
 - [Bot workspaces](features/bot-workspaces.md)
@@ -103,13 +104,13 @@ Source review, a passing build, local integration tests and production acceptanc
 - [Event box](plans/event-box.md) (a bot's long work as tasks in a box, taken by a bounded number of its threads; built, stage by stage)
 - [codync-network and cloud assistants: what's left](plans/codync-network-next.md) (network screens in every app, access rules, Codync's own relays, and the rest, in build order)
 - [Agent sessions](plans/agent-sessions.md) (per coding agent: where its session id, title and busy state come from, its hooks, plugins and MCP config; research for a Network mailbox per session)
-- [Harness memory](plans/harness-memory.md) (the switch that keeps a harness's own memory on; a choice of it instead of Codync's, planned)
+- [Harness memory](plans/harness-memory.md) (the switch that keeps a harness's own memory on, and the one that turns Codync's off beside it)
 - [Error tracking detail](plans/error-tracking-detail.md) (symbolicated iPhone crashes and sessions, built; consented problem reports, proposed)
 - [Voice calls owned by the host](plans/voice-architecture.md) (shipped), with the [voice call transcripts](plans/voice-call-transcripts.md) it superseded and [CallKit](plans/callkit.md) (built, then taken out)
 - [Threads, kept for the team plan](plans/threads-for-teams.md) (reply threads removed in 2.20.1; what they were)
 - [UI and device access follow-up, 2026-10-22](plans/2026-10-22-ui-and-device-access.md) (a dated task ledger)
 - [Cloud agent infra](plans/cloud-agent-infra.md) (the roadmap's cloud track: coding agents in the cloud as dependable as on the user's computer; proposed)
-- [Codync Cloud](plans/codync-cloud.md) (a cloud computer Codync runs on the user's own cloud provider account, Boat or InstaBox, bring your own cloud; phase 1 built), its [provider survey](plans/codync-cloud-providers.md), [Boat trial log](plans/codync-cloud-boat-trial.md) and a not-adopted alternative for [updates](plans/codync-cloud-updates.md)
+- [Codync Cloud](plans/codync-cloud.md) (a cloud computer Codync runs on the user's own cloud provider account, Boat, InstaBox or E2B, bring your own cloud; phase 1 built), its [provider survey](plans/codync-cloud-providers.md), [Boat trial log](plans/codync-cloud-boat-trial.md) and a not-adopted alternative for [updates](plans/codync-cloud-updates.md)
 
 ## Investigations
 

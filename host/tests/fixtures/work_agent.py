@@ -1,8 +1,8 @@
 """Deterministic ACP agent for the tests of a bot's box: a bot that adds and steers work, and the thread that does it.
 
 In the chat: `ADD title|brief[|hold][|after=<title>][|folder=<path>][|place=<here or worktree>]`, `STEER how|title[|brief, or the title that gives way]`,
-`TELL title|words[|now]` (passes words on to a thread), `ASKTASK title|question` (asks a working thread), `STATUS`, `MESSAGE <bot id>|<request>` (asks another bot),
-`RECALL words` (looks back at the first task `recall_task` finds with them: its status, result and thread's steps). In a thread, the brief says what it does: `HOLD:<name>`
+`TELL title|words[|now][|reply]` (passes words on to a thread, or with `reply` asks it), `ANSWER title|answer[|for]` (`answer_thread`; `for`: on its card, for the user), `STATUS`, `MESSAGE <bot id>|<request>` (asks another bot),
+`RECALL words` (looks back at the first task `recall_task` finds with them: its status, result, thread's steps and, while it works, phase). In a thread, the brief says what it does: `HOLD:<name>`
 works until a `release-<name>` file is in its folder, `PERMISSION` asks for an approval (`PERMISSION:<name>`: once
 `release-<name>` is there), `ASK` asks the user to
 choose, `SHARE` sends a file (`QUOTE`: quoting the chat message that added the task), `ARTIFACT` publishes one,
@@ -17,7 +17,7 @@ asks for it, or (`MUTE`) says nothing again. `WORKFLOW:<name>` (to a host that a
 ends its turn; once `release-<name>` is there the workflow ends and the agent begins a turn by itself that reports
 (`AFTER:<seconds>` in the brief: it ends after that long; `GAP:<seconds>`: the agent's own turn begins that long
 after the workflow's end, as Claude's does once it has read the notice; `STOP`: the workflow is stopped instead, and no such turn
-follows; `JOIN`: the workflow ends as its
+follows; `LOST`: the same, the workflow lost (gone without an end); `JOIN`: the workflow ends as its
 turn does, and the agent's own turn begins before that turn's end and reports after it, failing with `TURNFAILS`). `SERVE:<port>` (to such a host) runs a server on `port` the way Claude's adapter reports a background command. `LOOP` makes the same tool call six
 times, `COMMAND` starts a shell command with a long title (`LONG_COMMAND`), which the task shows as what it does.
 `CONTEXT:<used>/<size>` reports that much of its context in use (`usage_update`), as Claude's adapter does.
@@ -42,8 +42,8 @@ does. It takes any model (`session/set_model`, logged to `models.jsonl`).
 
 Arguments: `as=<name>`: a task's report says `on <name>` (which agent did it). `no-load`: the agent doesn't advertise `session/load`, so a
 session can't be picked up again. It always advertises `session/fork`, which no thread may take. `steer`: it takes a message into its running turn (`_session/steering`), and the turn's reply
-ends with `joined <the message>`; the bot's question (`ask_thread`) it answers at once with `Answer: <the question>` (`SLOW` in it: after 62 seconds), and
-a late answer's turn in the chat replies `Late: <the answer>`. A `no-start` file in its folder: it doesn't start.
+ends with `joined <the message>`; the bot's question (`tell_thread`'s `reply`) it answers at once with `Answer: <the question>` (`SLOW` in it: after 3 seconds), and
+the answer's turn in the chat replies `Answered: <the answer>`. A `no-start` file in its folder: it doesn't start.
 A `signedout` file: every prompt fails asking to sign in (ACP's -32000). `thread-signedout` / `thread-limit`: a thread's
 turn does its work and then fails, asking to sign in or the way Claude's adapter reports a usage limit. A brief that
 says `SIGNIN` does that once: its turn leaves a `sign-in-asked` file and fails asking to sign in, and the message,
@@ -169,7 +169,10 @@ def task_id(title):
 
 
 def relayed(text):
-    """What the chat says of the reports in `text`: each task's report, or why it didn't finish."""
+    """What the chat says of the reports in `text`: each task's report, or why it didn't finish. In a group chat the
+    reports follow the room's lines, and the turn's closing line follows them."""
+    if "\n\nIt's your turn, " in text:
+        text = text[text.index("[Codync: your task ") :].split("\n\nIt's your turn, ", 1)[0]
     reports = text.split("\n\n[Codync: task reports, not the user", 1)[0].removeprefix("[Codync: your task ")
     parts = [part.partition("]") for part in reports.split("\n\n[Codync: your task ")]
     # Each names its task's id after its title, for tell_thread: what the chat says leaves it out.
@@ -257,14 +260,15 @@ def work(text, session):
             send({"method": "session/update", "params": {"sessionId": session, "update": update}})
         if "JOIN" in brief:
             # It ends as this turn does: the agent's own turn begins before this one's end and goes on after it.
-            ended = workflow_end(title, False, "TURNFAILS" in brief)
+            ended = workflow_end(title, "completed", "TURNFAILS" in brief)
             send_updates(session, ended[:2])
             threading.Thread(target=send_updates, args=(session, ended[2:], 0.5), daemon=True).start()
         else:
             after = re.search(r"AFTER:(\d+)", brief)
             gap = re.search(r"GAP:(\d+)", brief)
+            state = "lost" if "LOST" in brief else "stopped" if "STOP" in brief else "completed"
             threading.Thread(target=run_workflow, daemon=True, args=(
-                session, workflow.group(1), title, "STOP" in brief, int(after.group(1)) if after else None,
+                session, workflow.group(1), title, state, int(after.group(1)) if after else None,
                 int(gap.group(1)) if gap else 0)).start()
         notes.append("started the workflow, waiting for it to finish")
     serve = re.search(r"SERVE:(\d+)", brief)
@@ -333,22 +337,22 @@ def listens(port):
         return False
 
 
-def run_workflow(session, name, title, stopped, after, gap):
+def run_workflow(session, name, title, state, after, gap):
     """The workflow `WORKFLOW:<name>` started: it ends once `release-<name>` is there, or `after` seconds; the
     agent's own turn begins `gap` seconds after its end."""
     ends = time.monotonic() + after if after else None
     while not pathlib.Path("release-" + name).exists() and not (ends and time.monotonic() > ends):
         time.sleep(0.05)
-    ended = workflow_end(title, stopped)
+    ended = workflow_end(title, state)
     send_updates(session, ended[:1])
     send_updates(session, ended[1:], gap)
 
 
-def workflow_end(title, stopped, fails=False):
-    """The workflow's end, and the agent's own turn that answers it and reports (none after a stop; `fails`: it fails)."""
-    updates = [{"sessionUpdate": "async_task_state_update", "asyncTaskId": "w1",
-                "state": "stopped" if stopped else "completed"}]
-    if not stopped:
+def workflow_end(title, state, fails=False):
+    """The workflow's end as `state`, and the agent's own turn that answers it and reports (only after `completed`;
+    `fails`: it fails)."""
+    updates = [{"sessionUpdate": "async_task_state_update", "asyncTaskId": "w1", "state": state}]
+    if state == "completed":
         updates += [
             {"sessionUpdate": "async_task_spawned", "asyncTaskId": "turn-1", "name": "Claude is working",
              "taskType": "turn", "description": 'Dynamic workflow "after-change" completed'},
@@ -371,7 +375,9 @@ def send_updates(session, updates, after=0):
 def thread(text):
     """A thread's turn on what the user wrote to its thread."""
     # An outside app's message (MCP) opens with a line naming the app, before its words.
-    words = re.findall(r"^\[Codync: message [^\]]+\]\n(?:\[Codync: a message from [^\]]+\]\n)?([^\n]*)", text, re.M)
+    # A choice on its card quotes the card's question first.
+    words = re.findall(r"^\[Codync: message [^\]]+\]\n(?:\[Codync: a message from [^\]]+\]\n)?"
+                       r"(?:\[Codync: this replies to [^\n]*\n)?([^\n]*)", text, re.M)
     notes = ["picked up" if "in a session that can't be picked up" in text else "same session"]
     if any("NEST" in word for word in words):
         notes.append(said(chat_tool("add_task", {"title": "Inner", "brief": "x"}), "Nested: ")[:60])
@@ -386,9 +392,9 @@ ASKED = "[Codync: the bot that gave you this task asks you this"
 
 def answer_asked(session, question):
     """The bot's question, steered into a running turn: one short message, closed by a step, then on with the task.
-    `SLOW` in it answers after the bot's call stopped waiting."""
+    `SLOW` in it answers a moment later, long after the bot's call returned."""
     if "SLOW" in question:
-        cancel.wait(62)
+        cancel.wait(3)
     for update in ({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Answer: " + question}},
                    {"sessionUpdate": "tool_call", "toolCallId": "after-answer", "title": "Go on", "status": "completed"}):
         send({"method": "session/update", "params": {"sessionId": session, "update": update}})
@@ -396,7 +402,7 @@ def answer_asked(session, question):
 
 def chat_answer(text):
     """The chat's turn on its thread's question (`ask_chat`): answers it with `answer_thread`, then passes."""
-    task, question = re.search(r"\(([^)]+)\) asks you this while it works[^\n]*\n([^\n]*)", text).groups()
+    task, question = re.search(r"\(([^)]+)\) asks you this, and its task waits[^\n]*\n([^\n]*)", text).groups()
     if "QUIET" in question:
         return "(pass)"
     answer = "Chat: " + question
@@ -440,9 +446,10 @@ def plan_ask(session, n, kind, title, command=None):
 
 
 def plan(text, session):
-    """A plan thread's turn: the `PLAN:<step>` words in it, in order."""
+    """A plan thread's turn: the `PLAN:<step>` words in it, in order. The chat it opened from (its instructions) holds
+    the `/plan <topic>` message too: those words are the topic's, run once from the brief."""
     notes = []
-    for n, step in enumerate(re.findall(r"PLAN:(\w+)", text)):
+    for n, step in enumerate(re.findall(r"PLAN:(\w+)", re.sub(r"/plan [^\n]*", "", text))):
         if step == "write":
             notes.append("write " + plan_ask(session, n, "edit", "Write made.txt"))
         elif step == "ls":
@@ -471,10 +478,10 @@ def answer(text, session):
         # An agent that can't take it mid-turn: the question is a turn of its own.
         return "Answer: " + text.split("\n\n" + ASKED, 1)[0].strip().splitlines()[-1]
     if "answered the question you asked it" in text:
-        return "Late: " + re.search(r"after your call stopped waiting\.\]\n([^\n]*)", text).group(1)
+        return "Answered: " + re.search(r"answered the question you asked it[^\n]*\n([^\n]*)", text).group(1)
     if "[Codync watchdog]" in text:
         return "(pass)" if "PASS" in text else "Watchdog: " + text.split("looks stuck: ", 1)[1].split(". Look at it", 1)[0]
-    if "asks you this while it works" in text:
+    if "asks you this, and its task waits" in text:
         return chat_answer(text)
     if "[Codync: your task" in text:
         return relayed(text)
@@ -488,7 +495,7 @@ def answer(text, session):
         return elsewhere("Routine", text)
     if "sent you this request" in text:
         return elsewhere("Request", text)
-    command = re.search(r"^(ADD|STEER|TELL|ASKTASK|STATUS|MESSAGE|RECALL)\b ?(.*)$", text, re.M)
+    command = re.search(r"^(ADD|STEER|TELL|ANSWER|STATUS|MESSAGE|RECALL)\b ?(.*)$", text, re.M)
     if not command:
         # An agent on its own hears the user's words alone, `PAUSE:<name>` in them too.
         hold(text, "PAUSE")
@@ -524,17 +531,19 @@ def answer(text, session):
         return said(chat_tool("steer_task", arguments), "Steered: ")
     if name == "TELL":
         title, words, *flags = rest.split("|")
-        arguments = {"thread": task_id(title), "text": words, "now": "now" in flags}
+        arguments = {"thread": task_id(title), "text": words, "now": "now" in flags, "reply": "reply" in flags}
         return said(chat_tool("tell_thread", arguments), "Told: ")
-    if name == "ASKTASK":
-        title, question = rest.split("|", 1)
-        return said(chat_tool("ask_thread", {"thread": task_id(title), "question": question}), "Asked: ")
+    if name == "ANSWER":
+        title, words, *flags = rest.split("|")
+        arguments = {"thread": task_id(title), "answer": words, "forUser": "for" in flags}
+        return said(chat_tool("answer_thread", arguments), "Answered thread: ")
     if name == "RECALL":
         found = json.loads(chat_tool("recall_task", {"query": rest})["content"][0]["text"])["tasks"]
         if not found:
             return "Recalled nothing"
         task = json.loads(chat_tool("recall_task", {"task": found[0]["taskId"]})["content"][0]["text"])
-        return f"Recalled {task['title']}: {task['status']} | {task['result']} | {len(task['steps'])} steps"
+        phase = f" | {task['phase']}, next {task['next']}" if "phase" in task else ""
+        return f"Recalled {task['title']}: {task['status']} | {task['result']} | {len(task['steps'])} steps{phase}"
     return said(chat_tool("work_status", {}), "Status: ")
 
 

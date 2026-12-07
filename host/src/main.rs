@@ -229,12 +229,13 @@ enum Sub {
     /// service there).
     #[command(hide = true)]
     Keeper,
-    /// One workflow script, outside the host process. The host spawns this itself.
-    #[command(hide = true)]
-    WorkflowScript,
     /// Hold one agent's stdio so it outlives a host restart (`agent::shim`). The host spawns this itself.
     #[command(hide = true, name = "agent-shim")]
     AgentShim { socket: std::path::PathBuf },
+    /// Codync's own ACP adapter for Claude Code or Codex (`codync_agent::native`), started as `cli`. The host
+    /// starts this itself, as the agent of a bot on that harness.
+    #[command(hide = true, name = "agent-native")]
+    AgentNative { harness: String, cli: std::path::PathBuf },
     /// Built-in MCP servers that bots are started with (stdio).
     #[command(hide = true)]
     Mcp {
@@ -418,8 +419,16 @@ fn write_token_file(token: &str) -> Result<()> {
     Ok(())
 }
 
+fn main() -> Result<()> {
+    // One workflow script, spawned by the host. It caps its address space, so it runs before any runtime threads exist.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == workflows::SCRIPT_WORKER_ARG) {
+        return workflows::script_worker();
+    }
+    host_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn host_main() -> Result<()> {
     // Every TLS connection (the relay, HTTPS) uses aws-lc-rs, also in builds that have ring too.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     agent::init_runtime();
@@ -568,7 +577,6 @@ async fn main() -> Result<()> {
             println!("Token rotated. Restart the host so local helpers pick it up.");
             Ok(())
         }
-        Sub::WorkflowScript => workflows::script_worker(),
         Sub::Mcp { server: McpServer::Connectors { bot, port } } => {
             mcp::serve(bot, port, mcp::Server::Connectors).await
         }
@@ -589,6 +597,17 @@ async fn main() -> Result<()> {
         }
         Sub::Tui { url, token, port } => tui::run(url, port, token).await,
         Sub::AgentShim { socket } => codync_agent::shim::serve(socket).await,
+        Sub::AgentNative { harness, cli } => {
+            let runtime = codync_agent::native::Runtime::of(&harness)
+                .ok_or_else(|| anyhow::anyhow!("Codync has no adapter of its own for {harness}"))?;
+            // Its stdout is the protocol: lines go to stderr, which the host logs as the agent's.
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_env_filter("codync_agent=info,agent=info")
+                .init();
+            codync_agent::native::run(runtime, cli).await
+        }
     }
 }
 
@@ -628,6 +647,7 @@ async fn serve(bind: Option<std::net::IpAddr>, port: u16) -> Result<()> {
     }
     watchdog::start(&hub, service::data_dir(), service::started_by_service());
     let agent_checks = background::start(&hub);
+    tokio::spawn(commit_identity_upgrade());
     tracing::info!(version = env!("CARGO_PKG_VERSION"), %bind, port, "codync-host listening");
     // Peer addresses: some settings may only be changed from this computer.
     let app = api::router(hub.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -646,6 +666,16 @@ async fn serve(bind: Option<std::net::IpAddr>, port: u16) -> Result<()> {
     tracing::info!("codync-host stopped");
     // A keychain read may still wait on an unlock prompt; dropping the runtime would wait for it.
     std::process::exit(0)
+}
+
+/// Makes a pending `identity.json` upgrade final once this host has run past the updater's
+/// 30-second health check: a rollback before then restarts an older host, which reads only v1.
+async fn commit_identity_upgrade() {
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let committed = tokio::task::spawn_blocking(|| identity::Identity::commit_upgrade(&service::data_dir())).await;
+    if let Err(e) = committed.map_err(anyhow::Error::from).and_then(|r| r) {
+        tracing::warn!(error = format!("{e:#}"), "couldn't finish upgrading identity.json");
+    }
 }
 
 /// Resolves on Ctrl-C or SIGTERM.

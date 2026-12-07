@@ -10,10 +10,11 @@ public enum ThreadGrouping: String, CaseIterable, Sendable {
     public static let noBotGroup = "bot:plain"
 }
 
-/// All bots' work as the Threads tab lists it, the desktop's `threadSections`: what needs the user on top, then the plan
-/// threads (`plans`, whatever the grouping; one whose start card waits is under Needs you), then the groups `grouping` makes (a folder a thread works in outside its bot's own, a worktree of it being the bot's; a
+/// All bots' work as the Threads tab lists it, the desktop's `threadSections`: what needs the user on top, then the groups `grouping` makes (a folder a thread works in outside its bot's own, a worktree of it being the bot's; a
 /// routine's runs; a group per bot in the roster's order, which is the bot list's, every computer's threads without a
 /// bot in one; or one per computer, in the order the computers come; by status, `byStatus` instead), then the rest. Newest first inside each, or by when each last moved.
+/// A plan thread is listed where its group puts it; inside a group its plans come before its other threads
+/// (`Group.threads`, `Group.plans`).
 public struct ThreadSections<Row> {
     public struct Item: Identifiable {
         public let of: Row
@@ -31,6 +32,8 @@ public struct ThreadSections<Row> {
         /// failed run too), working, waiting, else done; a status that doesn't show (`shown`) counts as done.
         public var statusGroup: StatusGroup {
             if task.dot == .unread || task.dot == .failed { return .unread }
+            // An open plan waits for the user to start it: never done.
+            if task.planOpen { return .waiting }
             guard shown else { return .rest }
             return switch task.status {
             case .working: .working
@@ -47,7 +50,12 @@ public struct ThreadSections<Row> {
         public let kind: Kind
         /// The folder's last name, the routine's, the bot's or the computer's.
         public let title: String
+        /// Its plans, then its threads (`plans + threads`).
         public internal(set) var rows: [Item] = []
+        /// Its threads that aren't plans.
+        public var threads: [Item] { rows.filter { !$0.task.isPlan } }
+        /// Its plan threads, which it lists first, apart above its other threads under a small Plans heading.
+        public var plans: [Item] { rows.filter(\.task.isPlan) }
 
         /// The highest dot of the threads the user started in it.
         public var dot: NotificationDot? { rows.highestDot(\.task.dot) }
@@ -76,8 +84,6 @@ public struct ThreadSections<Row> {
     /// How it was grouped: by status, its headings count their rows.
     public let grouping: ThreadGrouping
     public let needsYou: [Item]
-    /// The plan threads that don't need the user, left out of every other part.
-    public let plans: [Item]
     public let groups: [Group]
     /// Grouped by status: each status group below Needs you that has rows, in `StatusGroup`'s order.
     public let byStatus: [(group: StatusGroup, rows: [Item])]
@@ -108,8 +114,7 @@ public struct ThreadSections<Row> {
         var found: [String: Group] = [:]
         var order: [String] = []
         var recent: [Item] = []
-        plans = newest(rows.filter { !asks($0) && $0.task.isPlan })
-        let rest = newest(rows.filter { !asks($0) && !$0.task.isPlan })
+        let rest = newest(rows.filter { !asks($0) })
         byStatus = grouping != .status ? [] : StatusGroup.allCases.compactMap { group in
             let rows = rest.filter { $0.statusGroup == group }
             return rows.isEmpty ? nil : (group, rows)
@@ -132,7 +137,13 @@ public struct ThreadSections<Row> {
         case .folder, .status, .none: order
         }
         var seen: Set<String> = []
-        groups = keys.filter { seen.insert($0).inserted }.compactMap { found[$0] }
+        groups = keys.filter { seen.insert($0).inserted }.compactMap { key in
+            found[key].map { group in
+                var group = group
+                group.rows = group.plans + group.threads
+                return group
+            }
+        }
         self.recent = recent
     }
 

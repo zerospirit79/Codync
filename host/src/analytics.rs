@@ -14,24 +14,31 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 
+mod dream;
 pub mod errors;
 mod event;
 mod lifecycle;
 mod link_failure;
 mod observe;
+mod refused;
 pub mod reported;
 mod session;
 mod side;
 mod turns;
 
+pub use dream::{
+    dream_failed, dream_ran, failure as failure_category, memory_edited, memory_imported, memory_tool,
+    refusal as memory_refusal,
+};
 pub use event::Event;
 pub use lifecycle::{
     DiscoveryStage, KV_STARTED, KeeperState, PairedAccount, PathStage, SleepOutcome, Via, cloud_keeper_checked,
-    cloud_sleep_asked, device_paired, discovery_failed, host_started, join_from_phone_answered, login_path_checked,
-    phone_connected, remote_screen_finished,
+    cloud_sleep_asked, device_paired, discovery_failed, handshake_failed, host_started, join_from_phone_answered,
+    login_path_checked, phone_connected, push_trimmed, remote_screen_finished,
 };
 pub use link_failure::LinkFailure;
 pub use observe::{answered, failed, observe_call};
+pub use refused::{Refused, category};
 pub use reported::track;
 pub use side::{SideOutcome, side_answered, side_asked};
 pub use turns::{
@@ -71,6 +78,14 @@ pub enum NetworkStage {
     Ceiling,
     /// A network saved before the `auto` default couldn't keep the computers already in it at `allow`.
     Migrate,
+    /// *Add to the network* for a cloud computer: the sealed invite didn't go, or the cloud computer couldn't open
+    /// or use it (`remote::network_invites`).
+    CloudInvite,
+}
+
+/// A cloud computer joined a network with the sealed invite another computer of the account sent it.
+pub fn network_joined_by_cloud(hub: &Hub) {
+    capture(hub, Event::NetworkJoined, Map::from_iter([("via".into(), "cloud".into())]));
 }
 
 /// Reports a network step that failed; never the error's text, a name or an address.
@@ -82,6 +97,7 @@ pub fn network_failed(hub: &Hub, stage: NetworkStage) {
         NetworkStage::Receive => "receive",
         NetworkStage::Ceiling => "ceiling",
         NetworkStage::Migrate => "migrate",
+        NetworkStage::CloudInvite => "cloud_invite",
     };
     capture(hub, Event::NetworkFailed, Map::from_iter([("stage".into(), stage.into())]));
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { fastModeRefusal, fastModeShown } from '@shared/fast-mode'
-import { restLine, restOf, withBackend, withThreadSettings } from '@shared/fallbacks'
+import { restLine, restOf, withBackend, withThreadBackend, withThreadSettings } from '@shared/fallbacks'
 import { draftOf, type Bot, type BotDraft, type CompactionThreshold } from '@shared/models'
 import { DEFAULT_THREADS, MAX_THREADS, threadsOfStep, threadsStep, UNLIMITED_STEP } from '@shared/work'
 import { CharacterAvatar } from '../../components/Avatar'
@@ -17,14 +17,14 @@ import { ModelPicker } from './ModelPicker'
 import { useModeMenu } from './mode-menu'
 import { loginSeats } from './seats'
 import { AgentStepBanner, FallbacksRow } from './Fallbacks'
-import { ThreadsAgentRow } from './ThreadsAgentRow'
+import { AgentStepRow } from './AgentStepRow'
 import { errorText, isValid, lastPathComponent, normalized, useFollowSaved, usePlugins, type Plugins } from './drafts'
 import { FormSheet } from '../marketplace/pieces'
 import { SkillSheet, type SkillRef } from '../marketplace/SkillSheet'
 import { AutoTextArea, AvatarPicker, Field, SwitchRow } from './parts'
 import { FolderPicker } from './FolderPicker'
 import { GitStateLine } from './GitStateLine'
-import { UsageBrakes } from './UsageBrakes'
+import { LimitsSection } from './Limits'
 import { HomeFolderRow, ProjectsRow, WorktreeModeRow } from './ProjectsRows'
 import { ProjectSettingsRows } from './ProjectSettingsRows'
 import { withProject } from './projects'
@@ -50,7 +50,7 @@ export function BotEditorView({ draft: initial }: { draft: BotDraft }) {
     setSaving(true)
     setError(null)
     store
-      .save(normalized(draft))
+      .save(normalized(draft, initial.id ? store.bots.get(initial.id) : undefined))
       .then(dismiss)
       .catch((e: unknown) => setError(errorText(e)))
       .finally(() => setSaving(false))
@@ -90,7 +90,7 @@ export function BotSettingsPanel({ botId }: { botId: string }) {
     if (!draft || !bot || JSON.stringify(draft) === JSON.stringify(draftOf(bot)) || !isValid(draft)) return
     const timer = setTimeout(() => {
       store
-        .save(normalized(draft))
+        .save(normalized(draft, bot))
         .then(() => setError(null))
         .catch((e: unknown) => setError(errorText(e)))
     }, 600)
@@ -192,14 +192,20 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
         onChange={(on) => onChange((d) => withThreadSettings(d, on, backends))}
       />
       {draft.threadAgent ? <>
-        <ThreadsAgentRow agent={draft.threadAgent} bot={saved} onChange={onChange} />
+        <AgentStepRow
+          title="Threads' agent"
+          agent={draft.threadAgent}
+          bot={saved}
+          set={(change) => onChange((d) => (d.threadAgent ? { ...d, threadAgent: { ...d.threadAgent, ...change } } : d))}
+          pick={(backend, loginProfile) => onChange((d) => withThreadBackend(d, { backend, loginProfile }))}
+        />
         <FallbacksRow threads draft={draft} bot={saved} onChange={onChange} />
       </> : null}
     </VStack>
   ) : null
 
   return (
-    <div className="bot-form">
+    <div className="bot-form scroll-edges">
       <div className="bot-form-content">
         <CardSection title="Instructions" fold="bot.instructions">{instructions}</CardSection>
         <CardSection title="Agent" fold="bot.agent">
@@ -291,7 +297,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
           ) : null}
         </CardSection>
 
-        {saved ? <UsageBrakes draft={draft} saved={saved} set={set} /> : null}
+        {saved ? <LimitsSection draft={draft} saved={saved} set={set} /> : null}
 
         <CardSection title="Activity" fold="bot.activity">
           <SwitchRow title="Notifications" detail="Get notified when this bot finishes or needs you" on={draft.notify ?? true} onChange={(on) => set('notify', on)} />

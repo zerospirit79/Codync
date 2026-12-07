@@ -53,6 +53,9 @@ data class BotDraft(
     val slowNearLimitPercent: Int? = null,
     val pauseNearLimit: Boolean? = null,
     val pauseNearLimitPercent: Int? = null,
+    /** Its limits ([Bot.limits]), all of them, by key; null where the host has none, so they aren't sent. The host merges
+     *  them into the saved ones key by key. */
+    val limits: Map<String, Limit>? = null,
     /** Its projects ([Bot.projects]), the default first; null where the host has none, so neither they nor [cwd] are sent. */
     val projects: List<String>? = null,
     /** Where its threads work ([Bot.worktreeMode]); null where the host has none, or on a new bot, so it isn't sent. */
@@ -106,8 +109,12 @@ data class BotDraft(
     }
     fun withoutSharedFolder(project: String, name: String): BotDraft =
         copy(sharedFolders = (sharedFolders.orEmpty() + (project to sharedFolders(project) - name)).filterValues { it.isNotEmpty() })
-    fun body(): JsonObject {
-        val normalized = if (backend == "custom") this else copy(command = null)
+    /**
+     * What the host should get: the typed command only on a custom agent; on the built-in agent the bot already runs
+     * ([saved], null for a new bot), the bot's own command (#786); any other agent, none.
+     */
+    fun body(saved: Bot?): JsonObject {
+        val normalized = if (backend == "custom") this else copy(command = saved?.command?.takeIf { backend == saved.backend })
         // updateBot merges a patch: null clears model, command or the connector choice, but an unset
         // switch or fallback list must stay out (the host's booleans and lists don't take null). Thread settings' agent goes
         // as null (off) only to a host that has it.
@@ -120,7 +127,7 @@ data class BotDraft(
     }
     /** A template carries the bot's setup, not its fallbacks or its threads' agent (they name this computer's agents): readable JSON, keys sorted as on iOS. */
     fun template(): String = TemplateJson.encodeToString(JsonObject.serializer(),
-        JsonObject(body().filterKeys { it !in TEMPLATE_SKIPS }.toSortedMap()))
+        JsonObject(body(saved = null).filterKeys { it !in TEMPLATE_SKIPS }.toSortedMap()))
 
     /**
      * This draft with each field it hasn't changed from [base] (the bot as the form loaded it) taken from [fresh] (the
@@ -129,13 +136,15 @@ data class BotDraft(
      */
     fun rebased(base: BotDraft, fresh: BotDraft): BotDraft {
         val (mine, old, new) = listOf(this, base, fresh).map { WireJson.encodeToJsonElement(it).jsonObject }
-        return WireJson.decodeFromJsonElement(JsonObject(mine.mapValues { (key, value) -> if (value == old[key]) new.getValue(key) else value }))
+        val merged: BotDraft = WireJson.decodeFromJsonElement(JsonObject(mine.mapValues { (key, value) -> if (value == old[key]) new.getValue(key) else value }))
+        // Limits one at a time: one changed here keeps one changed elsewhere.
+        return merged.copy(limits = rebasedLimits(limits, base.limits, fresh.limits))
     }
 
     companion object {
         /** A new bot starts with a random face, like iOS. */
         val AVATAR_COLORS = listOf("black", "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray")
-        private val UNSET = setOf("fastMode", "notify", "fallbacks", "selfFallbacks", "offeredToNetwork", "reachableByAssistants", "compaction", "maxThreads", "threadWorktrees", "slowNearLimit", "slowNearLimitPercent", "pauseNearLimit", "pauseNearLimitPercent", "threadFallbacks", "projects", "worktreeMode", "sharedFolders")
+        private val UNSET = setOf("fastMode", "notify", "fallbacks", "selfFallbacks", "offeredToNetwork", "reachableByAssistants", "compaction", "maxThreads", "threadWorktrees", "slowNearLimit", "slowNearLimitPercent", "pauseNearLimit", "pauseNearLimitPercent", "limits", "threadFallbacks", "projects", "worktreeMode", "sharedFolders")
         /** Who reaches a bot and the login profile it runs on belong to its computer, not its setup. */
         private val TEMPLATE_SKIPS =
             setOf("id", "pinned", "hidden", "loginProfile", "fallbacks", "selfFallbacks", "offeredToNetwork", "reachableByAssistants",
@@ -148,7 +157,7 @@ data class BotDraft(
             bot.modelOptions, bot.fastMode, bot.pinned, bot.hidden, bot.notify, bot.connectors, bot.skills, bot.computer, bot.manageTeam ?: false, bot.fallbacks, bot.selfFallbacks,
             bot.offeredToNetwork, bot.reachableByAssistants, bot.mode, bot.compaction, bot.loginProfile, bot.maxThreads, bot.threadWorktrees,
             slowNearLimit = bot.slowNearLimit, slowNearLimitPercent = bot.slowNearLimitPercent,
-            pauseNearLimit = bot.pauseNearLimit, pauseNearLimitPercent = bot.pauseNearLimitPercent,
+            pauseNearLimit = bot.pauseNearLimit, pauseNearLimitPercent = bot.pauseNearLimitPercent, limits = bot.limits,
             // A host with projects says where threads work: what tells its bots from an older host's.
             projects = bot.projects.takeIf { bot.worktreeMode != null }, worktreeMode = WorktreeMode.of(bot.worktreeMode),
             sharedFolders = bot.sharedFolders,

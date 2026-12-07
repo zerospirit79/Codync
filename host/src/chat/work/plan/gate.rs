@@ -1,7 +1,10 @@
 //! Codync's gate on a plan thread's agent: every permission request it sends is answered here, by the host, with no
 //! card. Reads, searches and web fetches go ahead; a command only when [`super::classify`] passes it; Codync's own
-//! `chat` and `memory` tools (which refuse a plan thread what it may not do themselves); everything else is denied.
+//! `chat` and `memory` tools (which refuse a plan thread what it may not do themselves) and the `computer` tools that
+//! only look; everything else is denied.
 
+/// Whether a command runs a browser (`plan_request_gated`'s `browser`).
+pub use super::browser::is_browser;
 use super::classify::{self, Refusal};
 use codync_agent::acp::Permission;
 use serde::Serialize;
@@ -18,6 +21,8 @@ pub enum Reason {
     Operator,
     Flag,
     DataFolder,
+    /// A browser script that may reach past the browser.
+    Script,
     /// Asked outside a turn (a background subagent).
     Background,
 }
@@ -29,6 +34,7 @@ impl From<Refusal> for Reason {
             Refusal::Operator => Self::Operator,
             Refusal::Flag => Self::Flag,
             Refusal::DataFolder => Self::DataFolder,
+            Refusal::Script => Self::Script,
         }
     }
 }
@@ -66,7 +72,7 @@ fn names_data_folder(permission: &Permission) -> bool {
 }
 
 /// Whether a request titled `title` calls one of Codync's own tools a plan thread may use: the `chat` server's
-/// [`super::tools::IN_PLAN`] or a memory read. Agents title an MCP call `mcp__chat__save_plan`, `mcp.chat.save_plan`,
+/// [`super::tools::IN_PLAN`] or a memory read. Agents title an MCP call `mcp__chat__save_plan`,
 /// `chat.save_plan` or `save_plan (chat MCP Server)`, the server `codync-chat` / `codync_chat` when the user's
 /// config has its own `chat`.
 fn own_tool(title: &str) -> bool {
@@ -74,6 +80,8 @@ fn own_tool(title: &str) -> bool {
     match server.strip_prefix("codync-").or_else(|| server.strip_prefix("codync_")).unwrap_or(&server) {
         "chat" => super::tools::IN_PLAN.contains(&tool.as_str()),
         "memory" => crate::chat::memory::MEMORY_READS.contains(&tool.as_str()),
+        // Looking at the computer (the host refuses a plan thread the rest too).
+        "computer" => crate::screen::computer_tool_reads(&tool),
         _ => false,
     }
 }
@@ -85,7 +93,7 @@ fn server_and_tool(title: &str) -> Option<(String, String)> {
     }
     let (server, tool) = match title.strip_prefix("mcp__") {
         Some(rest) => rest.split_once("__")?,
-        None => title.strip_prefix("mcp.").unwrap_or(title).split_once('.')?,
+        None => title.split_once('.')?,
     };
     Some((server.to_owned(), tool.to_owned()))
 }
@@ -147,7 +155,14 @@ mod tests {
         assert_eq!(judge(&asked("other", "mcp__notion__create_page", None)), Verdict::Deny(Reason::Kind));
         assert_eq!(judge(&asked("other", "mcp__teamchat__save_plan", None)), Verdict::Deny(Reason::Kind));
         assert_eq!(judge(&asked("other", "mcp__codync_chat__save_plan", None)), Verdict::Allow);
-        assert_eq!(judge(&asked("other", "mcp.chat.propose_start_work", None)), Verdict::Allow);
+        assert_eq!(judge(&asked("other", "chat.propose_start_work", None)), Verdict::Allow);
+        if cfg!(not(target_os = "linux")) {
+            assert_eq!(judge(&asked("other", "mcp__computer__list_windows", None)), Verdict::Allow);
+            assert_eq!(judge(&asked("other", "mcp__codync-computer__get_window_state", None)), Verdict::Allow);
+        }
+        assert_eq!(judge(&asked("other", "mcp__computer__click", None)), Verdict::Deny(Reason::Kind));
+        assert_eq!(judge(&asked("other", "mcp__computer__type_text", None)), Verdict::Deny(Reason::Kind));
+        assert_eq!(judge(&asked("other", "mcp__computer__type_login", None)), Verdict::Deny(Reason::Kind));
         for tool in crate::chat::work::plan::tools::IN_PLAN {
             assert_eq!(judge(&asked("other", &format!("mcp__chat__{tool}"), None)), Verdict::Allow, "{tool}");
         }

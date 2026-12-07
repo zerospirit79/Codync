@@ -1,8 +1,9 @@
 package com.codync.android
 
 import com.codync.android.core.Bot
+import com.codync.android.core.GroupTask
 import com.codync.android.core.SourceKind
-import com.codync.android.core.ReplyThread
+import com.codync.android.core.GroupChat
 import com.codync.android.core.ThreadAwaiting
 import com.codync.android.core.ThreadPhase
 import com.codync.android.core.WorkTask
@@ -99,6 +100,15 @@ internal fun outsideLine(bot: Bot, tr: (String) -> String): String = when {
 internal fun startedByLine(task: WorkTask, tr: (String) -> String): String? =
     task.startedBy?.label?.takeIf { it.isNotEmpty() }?.let { tr("Started by {name} (MCP)").replace("{name}", it) }
 
+/** The group chat its bot started it from, under the thread's title; null for any other. */
+internal fun groupLine(task: WorkTask, tr: (String) -> String): String? =
+    task.group?.name?.takeIf { it.isNotEmpty() }?.let { fill(tr("From group {name}"), "name" to it) }
+
+/** A member's line about its task in a group, as its bubble shows it: how the task stands (the template translated first,
+ *  then the title, which is content), and what it reported under it. */
+internal fun groupTaskLines(link: GroupTask, tr: (String) -> String): Pair<String, String?> =
+    fill(tr(link.status.template), "title" to link.title) to link.summary
+
 /** Why a waiting task waits; [clock] writes when one waiting for a limit to reset goes on. */
 internal fun waitText(task: WorkTask, tr: (String) -> String, clock: (Long) -> String = RelativeTime::clock): String {
     if (task.cutIn) return tr("Was cut in on; starts again")
@@ -144,11 +154,12 @@ internal fun taskLine(task: WorkTask, tr: (String) -> String): String = when (ta
     WorkStatus.Waiting -> waitText(task, tr)
     WorkStatus.Working -> tr(phaseWords(task) ?: task.activity.ifEmpty { task.status.title })
     WorkStatus.Failed, WorkStatus.Stopped -> task.result.ifEmpty { tr(task.status.title) }
-    WorkStatus.NeedsYou, WorkStatus.Done -> tr(task.status.title)
+    WorkStatus.Done -> tr(if (task.planOpen) "Planning" else task.status.title)
+    WorkStatus.NeedsYou -> tr(task.status.title)
 }
 
-/** A group reply thread's line beside its group (desktop `replyLine`): it needs the user, else what it does. */
-internal fun replyLine(reply: ReplyThread, tr: (String) -> String): String = when {
+/** A group chat's line beside its group (desktop `groupChatLine`): it needs the user, else what it does. */
+internal fun groupChatLine(reply: GroupChat, tr: (String) -> String): String = when {
     reply.status == WorkStatus.NeedsYou -> tr("Needs you")
     else -> tr(reply.activity.ifEmpty { "Replying in the group" })
 }

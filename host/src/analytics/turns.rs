@@ -54,13 +54,26 @@ pub struct TurnEnd<'a> {
     /// A refusal that stayed one though its opening text names a usage or rate limit
     /// (`codync_agent::acp::refusal::mentions_limit`): a limit notice the host doesn't recognize yet.
     pub refusal_mentions_limit: bool,
+    /// The adapter's name (`agentInfo.name`): Codync's own for Claude Code and Codex (`codync-claude`,
+    /// `codync-codex`), so their failures read apart from any other adapter's.
+    pub adapter: Option<&'a str>,
 }
 
 /// `turn_finished`: the bot's agent, how the turn ended, why it failed, how long it ran, the ceiling a network
 /// rule held it to and, for a thread's turn, where its task came from; never its text or the error's.
 pub fn turn_finished(hub: &Hub, bot: &BotConfig, turn: TurnEnd<'_>) {
-    let TurnEnd { outcome, stop_reason, failure, source, work, ms, context_bytes, reminders, refusal_mentions_limit } =
-        turn;
+    let TurnEnd {
+        outcome,
+        stop_reason,
+        failure,
+        source,
+        work,
+        ms,
+        context_bytes,
+        reminders,
+        refusal_mentions_limit,
+        adapter,
+    } = turn;
     let failure = failure.map(failure_kind);
     let outcome = outcome_name(outcome, failure.map(|(kind, _)| kind));
     // ACP's stop reasons plus ours; anything else an adapter invents is just `other`.
@@ -90,6 +103,9 @@ pub fn turn_finished(hub: &Hub, bot: &BotConfig, turn: TurnEnd<'_>) {
     }
     if refusal_mentions_limit {
         p["refusal_mentions_limit"] = true.into();
+    }
+    if let Some(adapter) = adapter {
+        p["adapter"] = adapter.into();
     }
     if let Some((kind, rpc)) = failure {
         p["error"] = kind.into();
@@ -127,9 +143,14 @@ pub fn agent_fell_back(
     capture(hub, Event::AgentFellBack, p.as_object().cloned().unwrap_or_default());
 }
 
-/// `chat_model_picked`: the user picked `agent` in a bot chat's message box, while on a fallback or not.
-pub fn chat_model_picked(hub: &Hub, agent: &str, on_fallback: bool) {
-    capture(hub, Event::ChatModelPicked, obj(json!({"agent": agent, "onFallback": on_fallback})));
+/// `chat_model_picked`: the user picked `agent` in a bot chat's message box, while on a fallback or not; `on_command`:
+/// another agent, which runs on the command of the chain's step on it.
+pub fn chat_model_picked(hub: &Hub, agent: &str, on_fallback: bool, on_command: bool) {
+    capture(
+        hub,
+        Event::ChatModelPicked,
+        obj(json!({"agent": agent, "onFallback": on_fallback, "onCommand": on_command})),
+    );
 }
 
 /// What the step a turn fell back to changes (`agent_fell_back`'s `step`).
@@ -278,9 +299,9 @@ pub fn handoff_carried(hub: &Hub, agent: &str, login_profile: bool, kind: Carrie
 pub enum Retired {
     /// Every session sat unused for its [`IdleStop`].
     Idle,
-    /// A routine run ended with no other session open.
+    /// A thread's turn (a routine's run among them) ended with no other session open.
     RoutineFinished,
-    /// A routine run ended and the agent couldn't close its session, which holds MCP servers (Cursor can't close one).
+    /// A thread's turn ended and the agent couldn't close its session, which holds MCP servers (Cursor can't close one).
     SessionNotClosed,
     /// The agent dropped Codync's MCP servers from a live session (OpenCode 2.x after an idle while, #508), so it
     /// started again and reopened the session with them.
@@ -384,7 +405,7 @@ pub fn agent_command_sent(hub: &Hub, agent: &str) {
 
 /// Why a turn failed, as a category (plus the agent's JSON-RPC error, for its code and own
 /// category): never the error's text, which can hold paths and agent output.
-fn failure_kind(e: &anyhow::Error) -> (&'static str, Option<&codync_agent::acp::RpcError>) {
+pub(super) fn failure_kind(e: &anyhow::Error) -> (&'static str, Option<&codync_agent::acp::RpcError>) {
     use crate::agent::fallback::{Reason, reason};
     use codync_agent::acp::{Failure, FailureKind, RpcError};
     // `downcast_ref` rather than the chain: it finds a `Failure` added as context too (`FailureKind::StartRace`).
@@ -411,6 +432,11 @@ fn failure_kind(e: &anyhow::Error) -> (&'static str, Option<&codync_agent::acp::
         // and a NotFound here is the host's own (a bot's missing folder).
         if cause.downcast_ref::<std::io::Error>().is_some() {
             return ("io", None);
+        }
+        // An HTTP request of the host's own failed while starting the agent: its download from the ACP registry, or
+        // Node.js's (#783).
+        if cause.downcast_ref::<reqwest::Error>().is_some() {
+            return ("download", None);
         }
     }
     ("other", None)
@@ -490,6 +516,9 @@ mod tests {
         let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "/Users/me/bin/agent");
         let spawn = Err::<(), _>(missing).context("starting `/Users/me/bin/agent`");
         assert_eq!(code(&spawn.expect_err("failed")), ("io", None));
+        let request = reqwest::Client::new().get("not a url").build().expect_err("not a url");
+        let download = Err::<(), _>(request).context("downloading agent.zip for an-agent");
+        assert_eq!(code(&download.expect_err("failed")), ("download", None));
         let rpc_error = |code, message: &str, kind: Option<&str>| {
             anyhow::Error::new(RpcError { code, message: message.into(), kind: kind.map(Into::into) })
         };
@@ -536,6 +565,7 @@ mod tests {
             context_bytes: 0,
             reminders: 0,
             refusal_mentions_limit: false,
+            adapter: Some("codync-claude"),
         };
         for cfg in [&own, &thread] {
             turn_finished(&hub, cfg, turn);
@@ -543,6 +573,7 @@ mod tests {
         let mut rx = hub.analytics.rx.locked().take().expect("nothing read it yet");
         let mut work = Vec::new();
         while let Ok(super::super::Msg::Event(event)) = rx.try_recv() {
+            assert_eq!(event["properties"]["adapter"], "codync-claude");
             work.push(event["properties"]["work"].clone());
         }
         assert_eq!(work, [Value::Null, json!("routine")], "the bot's own turn in its chat has none");

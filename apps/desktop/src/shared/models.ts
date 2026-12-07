@@ -3,7 +3,8 @@ import type { CallLine } from './calls'
 import { normalizeDevServer, type DevServer } from './dev-servers.ts'
 import { chatDot, type Dot } from './dot.ts'
 import { fill } from './fill.ts'
-import { normalizeMaxThreads, normalizeOutside, normalizeReplyThreads, normalizeWork, wireMaxThreads, type MaxThreads, type OutsideStatus, type ReplyThread, type WorkTask } from './work.ts'
+import { normalizeLimits, type Limit } from './limits.ts'
+import { normalizeMaxThreads, normalizeOutside, normalizeGroupChats, normalizeWork, wireMaxThreads, type MaxThreads, type OutsideStatus, type GroupChat, type WorkTask } from './work.ts'
 
 // Wire types for codync-host (see host/src/api/). Field names match the
 // host's camelCase JSON. Timestamps are epoch milliseconds.
@@ -88,6 +89,19 @@ export interface Bot {
   harnessMemory: boolean | null
   /** The harness keeps one memory for all its sessions that Codync can't turn off (Hermes Agent, Gemini CLI): every bot on it shares it. */
   harnessMemoryShared: boolean
+  /** Codync's own memory; off only beside the harness's own, which is then the bot's only memory. */
+  codyncMemory: boolean
+  /** Memory keeps what the user says about themselves, not only the work. */
+  rememberPerson: boolean
+  /** The bot keeps what the user says about themselves, as its switch and its memories make it (only in the memory all bots share, unless its harness's own is its only memory): the line under the switch. */
+  rememberingPerson: boolean
+  /** Dreaming's own agent, login and model (null: the bot's own agent, on `dreamModelRule`'s model), the model per
+   *  agent id under Per agent, quiet minutes and messages a run (null: the host's defaults, 20 and 15). */
+  dreamAgent: Fallback | null
+  dreamModelRule: DreamModelRule
+  dreamModels: Record<string, string>
+  dreamIdleMinutes: number | null
+  dreamBatch: number | null
   /** When Codync summarizes the chat ahead of time; null where it doesn't (an agent it can't ask, an older host). */
   compaction: CompactionThreshold | null
   /** The sizes the chat's window allows; null until its agent has told the window. */
@@ -108,9 +122,9 @@ export interface Bot {
   work: WorkTask[]
   /** The most threads it runs at once, 1 to 6 or `unlimited`; null from a host before the box. */
   maxThreads: MaxThreads
-  /** Its group reply threads that work now (or wait on the user in their group), oldest first: threads outside its
+  /** Its group chats that work now (or wait on the user in their group), oldest first: threads outside its
    * box and its seats. None from a host before them. */
-  replyThreads: ReplyThread[]
+  groupChats: GroupChat[]
   /** A thread that starts while another of the bot's works in the same git repository gets a worktree of its own;
    * null from a host before worktrees. */
   threadWorktrees: boolean | null
@@ -123,6 +137,9 @@ export interface Bot {
    * Continue. Null from a host before the setting. */
   pauseNearLimit: boolean | null
   pauseNearLimitPercent: number | null
+  /** The bot's limits (a group's on its room turns), each off by default, by key (`shared/limits.ts`); null from a host
+   * before them. */
+  limits: Record<string, Limit> | null
   /** The bot's folder is in a git repository: where `threadWorktrees` matters. */
   gitRepo: boolean
   /** The user's folders it sends work to, the first its default; empty from a host before projects (`hello.projects`),
@@ -205,6 +222,14 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     sharedMemory: raw.sharedMemory ?? true,
     harnessMemory: raw.harnessMemory ?? null,
     harnessMemoryShared: raw.harnessMemoryShared ?? false,
+    codyncMemory: raw.codyncMemory ?? true,
+    rememberPerson: raw.rememberPerson ?? true,
+    rememberingPerson: raw.rememberingPerson ?? raw.rememberPerson ?? true,
+    dreamAgent: raw.dreamAgent ?? null,
+    dreamModelRule: DREAM_MODEL_RULES.includes(raw.dreamModelRule as DreamModelRule) ? raw.dreamModelRule as DreamModelRule : 'cheapest',
+    dreamModels: raw.dreamModels ?? {},
+    dreamIdleMinutes: raw.dreamIdleMinutes ?? null,
+    dreamBatch: raw.dreamBatch ?? null,
     compaction: raw.compaction ?? null,
     compactionTokens: raw.compactionTokens ?? null,
     agentCompactSize: raw.agentCompactSize ?? null,
@@ -218,12 +243,13 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     workingChat: raw.workingChat ?? null,
     work: normalizeWork(raw.work),
     maxThreads: normalizeMaxThreads(raw.maxThreads),
-    replyThreads: normalizeReplyThreads(raw.replyThreads),
+    groupChats: normalizeGroupChats(raw.groupChats),
     threadWorktrees: raw.threadWorktrees ?? null,
     slowNearLimit: raw.slowNearLimit ?? null,
     slowNearLimitPercent: raw.slowNearLimitPercent ?? null,
     pauseNearLimit: raw.pauseNearLimit ?? null,
     pauseNearLimitPercent: raw.pauseNearLimitPercent ?? null,
+    limits: normalizeLimits(raw.limits),
     gitRepo: raw.gitRepo ?? false,
     projects: raw.projects ?? [],
     projectGitRepos: raw.projectGitRepos ?? [],
@@ -266,7 +292,12 @@ export interface AgentCommand {
   hint?: string
   /** One of the agent's skills whose `SKILL.md` the host found: it counts later in a message too. */
   skill?: boolean
+  /** Where it comes from (host `CommandSource`); absent from a host older than it. */
+  source?: AgentCommandSource
 }
+
+/** Where one of the agent's commands comes from: its own command, its skill, a plugin's, or an MCP server's prompt. */
+export type AgentCommandSource = 'command' | 'skill' | 'plugin' | 'mcp'
 
 /** The fallback a bot runs on: which step, its agent and model, since when, and why it left the one before. */
 export interface AgentStep {
@@ -508,6 +539,24 @@ export interface ModelFallback {
 /** A choice card's (`request_decision`) lifecycle, as the host writes it in `status`. */
 export type DecisionStatus = 'pending' | 'answered' | 'expired'
 
+/** What a labeled tool call's symbol stands for: the app feature a Codync tool acts on, or `mcp` for an outside one. */
+export type ToolIconKind =
+  | 'task' | 'thread' | 'bot' | 'network' | 'memory' | 'routine' | 'workflow' | 'connector' | 'login' | 'extensions'
+  | 'computer' | 'plan' | 'skill' | 'artifact' | 'file' | 'devServer' | 'fallbacks' | 'decision' | 'question' | 'rename'
+  | 'react' | 'message' | 'mcp'
+
+/** A tool call in words (`tool` on a tool or permission entry): the host reads every way an agent names an MCP tool. */
+export interface ToolLabel {
+  /** The server as Codync names it (`chat`), or the outside one's. */
+  server: string
+  name: string
+  /** An English sentence the apps translate through their `{token}` phrases ("Add task: Fix login"). */
+  title: string
+  icon: ToolIconKind
+  /** An outside service's domain, for its logo. */
+  site?: string
+}
+
 export interface EntryData {
   /** Structured conversation data added to the existing team-tool notice. */
   botMessage?: BotMessage
@@ -551,6 +600,11 @@ export interface EntryData {
   clientNonce?: string
   title?: string
   toolKind?: string
+  /** tool and permission: the call in words, for one of an MCP server's tools (host 2.58.3+); missing for a command or
+   * file, which keep `title`: docs/features/chat-messages.md, "Tool calls". */
+  tool?: ToolLabel
+  /** tool and permission: the call's arguments, secrets hidden and long values cut by the host. */
+  input?: Record<string, unknown>
   /** tool and permission: the agent's id for the call, so an approval finds the tool entry with what it returned. */
   toolCallId?: string
   /** tool: whether it's the bot's own bookkeeping (composing its message, keeping its memory), left out of the
@@ -575,6 +629,8 @@ export interface EntryData {
   recommended?: number | null
   /** decision: `false` when only an option answers it (an agent's own question); missing: own words answer it too. */
   ownWords?: boolean
+  /** decision: the bot's chat answered a thread's card for the user, on their word in their message `message`. */
+  forUser?: { message?: string }
   command?: string
   detail?: string
   cwd?: string
@@ -618,6 +674,9 @@ export interface EntryData {
   planStart?: { version: number; parts?: unknown[] }
   /** notice in a plan thread: the working threads it started (`Working · … started`). */
   planWork?: string[]
+  /** agent in a group: a member's message about a task it started there, read through `groupTaskOf` (`group-task.ts`);
+   * `text` keeps an English fallback. */
+  groupTask?: unknown
 }
 
 export interface Entry {
@@ -743,9 +802,15 @@ export interface Usage {
   services?: UsageService[]
 }
 
+/** Which model of the bot's own agent dreaming runs on: the bot's, the agent's cheapest, or one per agent. */
+export const DREAM_MODEL_RULES = ['same', 'cheapest', 'perAgent'] as const
+export type DreamModelRule = (typeof DREAM_MODEL_RULES)[number]
+
 export interface Backend {
   id: string
   name: string
+  /** Its cheapest model, an alias the agent moves to its newest release (Claude's `haiku`); null where it has none. */
+  cheapest?: string | null
   available: boolean
   command: string
   installHint: string
@@ -903,7 +968,7 @@ export interface Hello {
   chatModel?: boolean
   /** A thread picked onto its own agent goes back to its bot's (`setThreadModel` with `follow`). */
   threadFollow?: boolean
-  /** Plan threads: `/plan`, `startThread` with `plan`, `readPlan`, and plan rows on `work` (`plans.ts`). */
+  /** Plan threads: `/plan`, `readPlan`, and plan rows on `work` (`plans.ts`). */
   planThreads?: boolean
 }
 
@@ -1061,6 +1126,13 @@ export interface BotDraft {
   reachableByAssistants?: boolean
   sharedMemory?: boolean
   harnessMemory?: boolean
+  codyncMemory?: boolean
+  rememberPerson?: boolean
+  dreamAgent?: Fallback | null
+  dreamModelRule?: DreamModelRule
+  dreamModels?: Record<string, string>
+  dreamIdleMinutes?: number
+  dreamBatch?: number
   /** Left out where the bot has none: the host keeps what it has. */
   compaction?: CompactionThreshold
   /** The most threads at once, 1 to 6 or null for no limit; left out for a host before the box. */
@@ -1072,6 +1144,9 @@ export interface BotDraft {
   slowNearLimitPercent?: number
   pauseNearLimit?: boolean
   pauseNearLimitPercent?: number
+  /** Only the limits changed here: the host merges them into the saved ones, so another device's change to another
+   * limit stays. */
+  limits?: Record<string, Limit>
   /** The whole list, the default first; left out for a host before projects. */
   projects?: string[]
   /** Left out for a host before projects. */
@@ -1127,4 +1202,6 @@ export interface GroupDraft {
   description: string
   members: string[]
   pinned?: boolean
+  /** Only the limits changed here (`Bot.limits`). */
+  limits?: Record<string, Limit>
 }

@@ -4,6 +4,9 @@ import com.codync.android.core.BackgroundTask
 import com.codync.android.core.Bot
 import com.codync.android.core.Computer
 import com.codync.android.core.Entry
+import com.codync.android.core.FromGroup
+import com.codync.android.core.GroupTask
+import com.codync.android.core.GroupTaskStatus
 import com.codync.android.core.MirrorEvent
 import com.codync.android.core.PendingSend
 import com.codync.android.core.SendStatus
@@ -152,6 +155,24 @@ class WorkWordsTest {
         assertNull("the user's own thread says nothing", startedByLine(own, english))
     }
 
+    @Test fun `a thread started from a group names it`() {
+        val own = task(WorkStatus.Working)
+        assertEquals("From group Crew", groupLine(own.copy(group = FromGroup("g", "Crew")), english))
+        assertNull("a task not from a group says nothing", groupLine(own, english))
+    }
+
+    @Test fun `a member's line about its task in a group is worded from its status, the title filled in after`() {
+        fun lines(status: GroupTaskStatus, summary: String? = null, title: String = "Fix login", tr: (String) -> String = english) =
+            groupTaskLines(GroupTask("m1", "t1", title, status, summary), tr)
+        assertEquals("Started: Fix login" to null, lines(GroupTaskStatus.Started))
+        assertEquals("Finished: Fix login" to "Patched auth.rs", lines(GroupTaskStatus.Done, "Patched auth.rs"))
+        assertEquals("Couldn't finish: Fix login", lines(GroupTaskStatus.Failed).first)
+        assertEquals("Stopped: Fix login", lines(GroupTaskStatus.Stopped).first)
+        assertEquals("the title is content, filled in once", "Started: Fix {title}", lines(GroupTaskStatus.Started, title = "Fix {title}").first)
+        val zh = mapOf("Finished: {title}" to "已完成：{title}")
+        assertEquals("已完成：Fix login", lines(GroupTaskStatus.Done, tr = { zh[it] ?: it }).first)
+    }
+
     @Test fun `a message to a thread shows until its transcript has it, and a refused one keeps its place and why`() {
         fun send(nonce: String, status: SendStatus = SendStatus.Sending, error: String? = null) = PendingSend(nonce, "b", "hi", 1, status, error)
         val state = AppState(Computer("fixture", "Studio", "fixture"))
@@ -236,6 +257,11 @@ class WorkWordsTest {
         assertNull(cardLine(card(""), english))
         assertNull(cardLine(card(null), english))
         assertNull(cardLine(null, english))
+        val labeled = Entry("c", 1, "b", 1, "permission", data = buildJsonObject {
+            put("title", "mcp__github__create_pull_request")
+            put("tool", buildJsonObject { put("title", "GitHub · Create pull request"); put("icon", "mcp") })
+        })
+        assertEquals("GitHub · Create pull request", cardLine(labeled, english))
     }
 
     @Test fun `the cut-in dialog names each live task, what it does and how long`() {
