@@ -1,6 +1,7 @@
 //! `turn_finished`: how each agent turn ended, never its text or the error's.
 
 use super::{Event, capture};
+use crate::agent::bot::SegKind;
 use crate::hub::Hub;
 use crate::store::BotConfig;
 use serde::Serialize;
@@ -127,6 +128,28 @@ fn outcome_name(outcome: TurnOutcome, error: Option<&str>) -> &'static str {
         TurnOutcome::Failed => "failed",
         TurnOutcome::Incomplete => "incomplete",
     }
+}
+
+/// `stop_forced`: the agent of a turn the user stopped ignored the cancel until the host stopped its process.
+/// `adapter`: as `turn_finished`'s, so Codync's own adapters read apart. What the turn was doing then: `tool`, the kind
+/// of a tool call still running (`execute`, `other`, ...); `streaming`, `text` or `thought` when it was writing one;
+/// `silent_secs`, how long the agent had sent nothing (long: it hung before the Stop).
+pub fn stop_forced(
+    hub: &Hub,
+    agent: &str,
+    adapter: Option<&str>,
+    tool: Option<&str>,
+    streaming: Option<SegKind>,
+    silent_secs: u64,
+) {
+    let streaming = streaming.map(SegKind::name);
+    capture(
+        hub,
+        Event::StopForced,
+        obj(
+            json!({"agent": agent, "adapter": adapter, "tool": tool, "streaming": streaming, "silent_secs": silent_secs}),
+        ),
+    );
 }
 
 /// `agent_fell_back`: a turn moved on from `agent` to the bot's next one, and why (never the error's text).
@@ -382,6 +405,33 @@ pub fn message_steered(hub: &Hub, agent: &str, how: Steer) {
     capture(hub, Event::MessageSteered, p.as_object().cloned().unwrap_or_default());
 }
 
+/// What came of the user's Edit on a queued message (`queued_message_recalled`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recall {
+    /// It came back to the message box.
+    Recalled,
+    /// The agent has it or is taking it.
+    TooLate,
+    /// It isn't there any more, or the bot didn't answer.
+    Failed,
+}
+
+/// `queued_message_recalled`: what came of it, how many files came back with it, whether it waited in a task's
+/// thread and what the user pressed (`via`), and whether a draft was already in the box (`draftMerged`). Never the
+/// text.
+pub fn queued_message_recalled(
+    hub: &Hub,
+    outcome: Recall,
+    files: usize,
+    thread: bool,
+    ask: crate::agent::bot::RecallAsk,
+) {
+    let p =
+        json!({"outcome": outcome, "files": files, "thread": thread, "via": ask.via, "draftMerged": ask.draft_merged});
+    capture(hub, Event::QueuedMessageRecalled, p.as_object().cloned().unwrap_or_default());
+}
+
 /// `skill_command_sent`: the user's message asked for skills by `/<id>`, at its start or later in the text (a
 /// composer chip), and how many: Codync's (`skills`), the agent's own named later in the text (`agent_skills`), and
 /// those of the agent's whose file was gone, so they went as plain text (`agent_skills_missing`).
@@ -419,6 +469,10 @@ pub(super) fn failure_kind(e: &anyhow::Error) -> (&'static str, Option<&codync_a
             FailureKind::StartRace => "start_race",
         };
         return (kind, None);
+    }
+    // A routine run's or workflow step's session setup ran past its time limit.
+    if e.is::<crate::chat::work::SetupTimedOut>() {
+        return ("setup_timeout", None);
     }
     // The same two tests that put a sign-in card in the chat (`invite_sign_in`, `fall_back`).
     if codync_agent::acp::needs_sign_in(e) || reason::of(e) == Some(Reason::SignedOut) {
