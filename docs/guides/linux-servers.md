@@ -47,7 +47,13 @@ The host listens on `0.0.0.0:19222` unless `install --bind` saved another addres
 
 - **Remote screen and the `computer` tool need a display.** They run on a desktop session (portals) or a plain X server, a virtual one included (`Xvfb`, with `DISPLAY` in the host's service environment), through GStreamer (`apps/screen-linux/`; packages in [remote screen](../features/remote-screen.md#cloud-computers)). The feature turns itself on only while a display is running, so on a server without one it stays off and nothing else is affected. Codync Cloud computers get such a display by themselves.
 - **No desktop app.** The Linux desktop app (`codync`, AppImage/deb/tar.gz) needs a graphical session; it uses the installed `codync-host`. On a server, use the phone, the desktop app on another computer over SSH, or `codync-host tui`.
-- **Keep-awake is a no-op.** The host tries `systemd-inhibit` while a bot works; VMs don't sleep, and failure only logs a warning.
+- **Keeping the machine awake does nothing.** While a bot works or a routine is scheduled, the host asks systemd
+  to delay sleep (`systemd-inhibit --what=sleep --mode=delay`: sleep is postponed by the inhibitor delay and then
+  happens, rather than being blocked). VMs don't sleep, and a missing `systemd-inhibit` only logs a warning.
+  `CODYNC_KEEP_AWAKE=0` (also `off`, `false`, `no`, in any case) stops the host asking for even that: set it in
+  the host's service with `systemctl --user edit codync-host` (`[Service]`, `Environment=CODYNC_KEEP_AWAKE=0`), or
+  in `~/.config/environment.d/` for a host started from a desktop session, then restart the host — it reads the
+  variable once, at start.
 - **One of the account's computers.** A VM pairs like any other computer; the phones show it beside the rest, under its own heading.
 - **Usage limits** come from the local Claude and Codex installs, same as on a desktop. Where Claude runs on a `claude setup-token` token (`CLAUDE_CODE_OAUTH_TOKEN`), its limits show after a bot's first turn, and only the windows Claude reports with it ([Claude's rate-limit event](../features/usage-limits.md#claudes-rate-limit-event)).
 

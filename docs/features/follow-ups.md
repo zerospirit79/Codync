@@ -104,8 +104,9 @@ The routine scheduler's one-second tick (`routines/runner.rs`) hands each due fo
   follow-up set after the restart continues the chain, so a restart never resets the limit on a watch.
 - **The state can't be saved** (the disk is full, SQLite is busy) when its turn begins or Stop drops it: the
   follow-up stays in the list and is handed to the bot again on the next tick.
-- **The computer was off or asleep:** it goes out on the first tick after. A waiting follow-up keeps the computer
-  from idle sleep like a scheduled routine, and a cloud computer wakes for it (`sleep_window`).
+- **The computer was off or asleep:** it goes out on the first tick after. A waiting follow-up asks systemd to
+  delay sleep like a scheduled routine (a delay inhibitor, not a block: the machine can still sleep), and a cloud
+  computer wakes for it (`sleep_window`).
 - **Stop** drops follow-ups already due and waiting behind the running turn, with a `Follow-up cancelled` line;
   ones set for later stay.
 - **The bot is deleted:** its follow-ups go with its routines.

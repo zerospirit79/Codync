@@ -317,7 +317,7 @@ When something needs another look later (a build that's still running, a reply t
 
 A follow-up can wait from 1 minute to 30 days. To cap them, turn on **Limit waiting follow-ups** (10 at once unless you change it) or **Limit follow-ups in a row** (24: then the bot stops and asks you whether to keep watching) in the bot's [Limits](/docs/bots#limits); both are off unless you turn them on.
 
-Follow-ups run on your computer, so the host has to be running and the computer awake. While one is waiting, Codync keeps the computer from going to sleep when idle. One that came due while the computer was off or asleep happens as soon as it's back.
+Follow-ups run on your computer, so the host has to be running and the computer awake. While one is waiting, Codync asks the computer to delay going to sleep instead of blocking it (a few seconds, then it can sleep; the follow-up goes out when it's back). One that came due while the computer was off or asleep happens as soon as it's back.
 
 ## Fresh conversations
 

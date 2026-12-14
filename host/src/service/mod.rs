@@ -158,8 +158,26 @@ pub fn lock_host() -> Result<std::fs::File> {
 #[derive(Default)]
 pub struct KeepAwake(Option<Child>);
 
+/// `CODYNC_KEEP_AWAKE=0` (or `off`, `false`, `no`, in any case) means the host holds no sleep inhibitor at all;
+/// anything else, or nothing set, keeps the default. Read once, so a change needs a host restart.
+fn keep_awake_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = keep_awake_value_off(std::env::var("CODYNC_KEEP_AWAKE").ok().as_deref());
+        if off {
+            tracing::info!("CODYNC_KEEP_AWAKE is off: the host leaves sleep to the machine while a bot works");
+        }
+        off
+    })
+}
+
+fn keep_awake_value_off(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 impl KeepAwake {
     pub fn set(&mut self, on: bool) {
+        let on = on && !keep_awake_off();
         match (on, self.0.is_some()) {
             (true, false) => {
                 let pid = std::process::id().to_string();
@@ -177,12 +195,16 @@ impl KeepAwake {
                         .stderr(Stdio::null())
                         .spawn()
                 } else {
+                    // `--mode=delay` rather than `block`: sleep is postponed by the inhibitor delay, not refused,
+                    // so a long turn never wedges the machine shut. systemd allows delay only for `sleep` (an `idle`
+                    // delay is refused outright and would hold nothing at all). A host that should not delay sleep
+                    // either sets `CODYNC_KEEP_AWAKE=0` ([`keep_awake_off`]).
                     Command::new("systemd-inhibit")
                         .args([
-                            "--what=sleep:idle",
+                            "--what=sleep",
                             "--who=Codync",
                             "--why=A bot is working or a routine is scheduled",
-                            "--mode=block",
+                            "--mode=delay",
                             "sleep",
                             "infinity",
                         ])
@@ -403,6 +425,16 @@ mod tests {
         assert!(ensure_port_free(port).unwrap_err().to_string().contains("--port"));
         drop(held);
         ensure_port_free(port).unwrap();
+    }
+
+    #[test]
+    fn keep_awake_is_off_only_for_the_documented_words() {
+        for off in ["0", "off", "OFF", "False", " no "] {
+            assert!(keep_awake_value_off(Some(off)), "{off}");
+        }
+        for on in [None, Some("1"), Some("on"), Some("yes"), Some("")] {
+            assert!(!keep_awake_value_off(on), "{on:?}");
+        }
     }
 
     #[test]

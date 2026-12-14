@@ -193,7 +193,8 @@ corresponding run record is retained.
 
 Intervals retain their original cadence; missed deadlines coalesce into one
 pending wake, including when a prior run is still active. Enabled time schedules
-keep the computer from idle sleep. Explicit sleep, closing the lid and powering
+ask systemd to delay sleep instead of blocking it (a delay inhibitor, which only
+postpones it): a machine that sleeps anyway runs the routine when it wakes. Explicit sleep, closing the lid and powering
 off still suspend local execution. The host uses an exclusive data-directory lock
 to prevent two daemons from firing the same schedules. Shutdown stops scheduling
 before stopping actors.
