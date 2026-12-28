@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::env::EnvFilter;
 
 /// Whether the process tree may use the network.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Network {
     /// Unrestricted.
@@ -13,6 +13,11 @@ pub enum Network {
     On,
     /// No connections in or out (Linux 6.7+ blocks TCP only, see [`crate::probe`]).
     Off,
+    /// Connections out only to these TCP ports of this computer (127.0.0.1), where the caller runs a proxy; no UDP and
+    /// no name lookups. Where the kernel can't tell them from the rest ([`crate::ports_gap`]) a tree doesn't start.
+    /// Under bubblewrap only [`crate::exec`] sets them up, through [`crate::enter_relay`]; the tree has a loopback of its
+    /// own there, so what it listens on isn't reached from outside.
+    Ports(Vec<u16>),
 }
 
 /// The rules for one process tree. Everything is readable unless hidden; nothing is writable unless listed.
@@ -97,6 +102,16 @@ impl Policy {
             .is_none_or(|(_, readable)| readable)
     }
 
+    /// Whether the tree may change `path` (symlinks resolved): inside a writable root, not locked, and not hidden; for
+    /// a trusted program outside acting on a path the tree named.
+    pub fn writes(&self, path: &Path) -> bool {
+        let Ok(real) = resolve(path) else { return false };
+        let Ok(policy) = self.resolved() else { return false };
+        policy.writable.iter().any(|root| real.starts_with(root))
+            && !policy.locked.iter().any(|lock| is_in(&real, lock))
+            && self.reads(path)
+    }
+
     /// The policy with every path absolute and symlinks resolved, as the kernel sees them
     /// (`/tmp` is `/private/tmp` on macOS). A path that doesn't exist yet keeps its missing tail.
     pub(crate) fn resolved(&self) -> Result<Self, crate::Error> {
@@ -107,7 +122,7 @@ impl Policy {
             locked: dedup(all(&self.locked)?.into_iter().chain(links(&self.locked)?).collect()),
             hidden: dedup(all(&self.hidden)?.into_iter().chain(host).collect()),
             readable: dedup(all(&self.readable)?),
-            network: self.network,
+            network: self.network.clone(),
             env: self.env.clone(),
             keyring: self.keyring,
         })
@@ -151,6 +166,16 @@ fn links(paths: &[PathBuf]) -> Result<Vec<PathBuf>, crate::Error> {
         .filter_map(|path| Some((path.parent()?, path.file_name()?)))
         .map(|(above, name)| Ok(resolve(above)?.join(name)))
         .collect()
+}
+
+/// Whether `path` is `folder` or in it, whatever the case where file systems ignore it: a locked file that doesn't
+/// exist yet has no spelling on disk to compare with.
+fn is_in(path: &Path, folder: &Path) -> bool {
+    if !cfg!(any(target_os = "macos", windows)) {
+        return path.starts_with(folder);
+    }
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(path).starts_with(lower(folder))
 }
 
 /// `path` made absolute with symlinks resolved; the part that doesn't exist yet is appended unchanged.
@@ -232,6 +257,20 @@ mod tests {
     #[test]
     fn relative_paths_are_refused() {
         assert!(matches!(resolve(Path::new("a/b")), Err(crate::Error::RelativePath(_))));
+    }
+
+    #[test]
+    fn only_an_open_path_that_is_neither_locked_nor_hidden_can_be_changed() {
+        // Absolute on every system.
+        let at = |path: &str| std::env::temp_dir().join("codync-x").join(path);
+        let policy = Policy::default().write(at("app")).lock(at("app/.envrc")).hide(at("app/keys"));
+        assert!(policy.writes(&at("app/src/main.rs")));
+        for closed in ["other", "app2", "app/.envrc", "app/keys/a"] {
+            assert!(!policy.writes(&at(closed)), "{closed}");
+        }
+        assert!(!policy.writes(Path::new("app/a")), "relative");
+        let other_case = policy.writes(&at("app/.ENVRC"));
+        assert_eq!(other_case, !cfg!(any(target_os = "macos", windows)), "the same file where case is ignored");
     }
 
     #[test]
