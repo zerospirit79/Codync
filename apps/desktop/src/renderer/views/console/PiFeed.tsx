@@ -54,7 +54,7 @@ export function PiFeed({ task, session, onSession, brief, onBrief, tick }: {
             {sessions.length ? `${index + 1}/${sessions.length}${shown ? ` (${shown.id.slice(0, 8)})` : ''}` : ''}
           </span>
           <button type="button" className="pi-nav" onClick={() => step(1)} disabled={index < 0 || index >= sessions.length - 1} aria-label={tr('Next session')}>›</button>
-          <Button kind="secondary" disabled={!shown} onClick={onBrief}>{brief ? 'Full output' : 'Brief'}</Button>
+          <Button kind="secondary" disabled={!shown} onClick={onBrief}>{brief ? tr('Full output') : tr('Brief log')}</Button>
         </span>
       </div>
       <ConsoleError error={error} />

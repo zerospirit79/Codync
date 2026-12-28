@@ -61,9 +61,9 @@ export function NavRail({ page, go, dots, approvals, workflows, openConsole }: {
         </Action>
       ))}
       <span className="nav-rail-space" />
-      <button className="nav-rail-entry no-drag" title={tr('Agent console')} aria-label={tr('Agent console')} data-console onClick={openConsole}>
+      <Action className="nav-rail-entry no-drag" title={tr('Agent console')} aria-label={tr('Agent console')} data-console onClick={openConsole}>
         <Icon name="terminal" size={16} weight="medium" />
-      </button>
+      </Action>
       <AccountNotice />
       <UpdateBadge size={32} />
       <Action data-page="settings" className={`nav-rail-entry no-drag ${page === 'settings' ? 'selected' : ''}`} title={tr('Settings')} aria-label={tr('Settings')} aria-current={page === 'settings' ? 'page' : undefined} onClick={() => go('settings')}>

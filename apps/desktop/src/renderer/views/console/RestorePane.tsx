@@ -52,7 +52,7 @@ export function RestorePane() {
         <div className="console-card">
           <HStack gap={10}>
             <span className="console-agent-icon"><Icon name="power" size={20} /></span>
-            <VStack align="stretch" gap={1} className="grow">
+            <VStack align="stretch" gap={2} className="grow">
               <Switch on={data.enabled} onChange={(on) => void run(() => consoleCall('consoleSetAutostart', { enabled: on }), on ? 'Autostart turned on.' : 'Autostart turned off.')} disabled={busy}>
                 {tr('Restore agents at sign-in')}
               </Switch>
@@ -74,7 +74,7 @@ export function RestorePane() {
           <div className="console-card compact" key={launch.id}>
             <HStack gap={10}>
               <span className="console-agent-icon"><Icon name="terminal" size={18} /></span>
-              <VStack align="stretch" gap={1} className="grow">
+              <VStack align="stretch" gap={2} className="grow">
                 <Text weight="medium">{launch.name}</Text>
                 <Text size="caption" tone="secondary" className="console-mono truncate">{launch.command} · {launch.cwd}</Text>
                 <Text size="caption" tone="secondary">added {clock(launch.addedAt)}</Text>
@@ -87,7 +87,7 @@ export function RestorePane() {
         <div className="console-card compact">
           <HStack gap={10}>
             <span className="console-agent-icon"><Icon name="arrow.clockwise" size={18} /></span>
-            <VStack align="stretch" gap={1} className="grow">
+            <VStack align="stretch" gap={2} className="grow">
               <Text weight="medium">{tr('Restore now')}</Text>
               <Text size="caption" tone="secondary">{tr("Starts the remembered agents that aren't running, the same way sign-in does.")}</Text>
             </VStack>

@@ -58,7 +58,7 @@ const SCRIPTS: Record<string, RegExp> = { ja: /[\p{sc=Hira}\p{sc=Kana}\p{sc=Han}
 const KEPT = new Set([
   'Apple', 'English', 'Google', 'Linux', 'Mac', 'Anthropic Console', 'Codync Cloud', 'Codync Screen', 'Dynamic Island', 'Live Activity', 'Secret Service',
   'App', 'Artifact', 'Bot', 'CLI', 'Cron', 'Dev servers', 'Event box', 'Git repository', 'OK', 'Pull request #{number}, {status}', 'Regex', 'Shell', 'Thread', 'Threads', 'URL', 'Webhook',
-  'API_KEY=…', 'Authorization: Bearer …', 'Zero KB', '{count} tokens', '{count} / 2,000 tokens',
+  'API_KEY=…', 'Authorization: Bearer …', 'Zero KB', '{count} tokens', '{count} / 2,000 tokens', 'PROGRESS.md',
 ])
 
 test('a translation is in its own language: none is left in English, or in the language of another catalog', () => {

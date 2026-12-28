@@ -59,7 +59,7 @@ export function AgentsPane() {
             <div className="console-card" key={agent.id} data-agent={agent.id}>
               <HStack gap={10} align="center">
                 <span className="console-agent-icon"><AgentIcon registry={agent.registry ?? agent.id} size={22} /></span>
-                <VStack align="stretch" gap={1} className="grow">
+                <VStack align="stretch" gap={2} className="grow">
                   <HStack gap={8}>
                     <Text weight="semibold">{agent.name}</Text>
                     {running.length ? <Badge tone="green">{running.length} {tr('running')}</Badge> : null}
@@ -94,7 +94,7 @@ export function AgentsPane() {
           <div className="console-card compact" key={tool.name}>
             <HStack gap={10}>
               <span className="console-agent-icon"><AgentIcon size={20} /></span>
-              <VStack align="stretch" gap={1} className="grow">
+              <VStack align="stretch" gap={2} className="grow">
                 <Text weight="medium">{tool.name}</Text>
                 <Text size="caption" tone="secondary" truncate>{tool.path}</Text>
               </VStack>
