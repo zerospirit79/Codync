@@ -7,18 +7,19 @@
 //! through `spawn_blocking`.
 
 use anyhow::{Context, Result};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 mod addresses;
 pub use addresses::{addresses, interface_addresses, is_tailscale, public_addresses};
 pub mod bind;
+mod keep_awake;
+pub use keep_awake::KeepAwake;
 
 #[cfg(unix)]
 mod unix;
@@ -152,79 +153,6 @@ pub fn lock_host() -> Result<std::fs::File> {
     fs2::FileExt::try_lock_exclusive(&file)
         .context("another codync-host is already running for this data directory")?;
     Ok(file)
-}
-
-/// Holds a sleep inhibitor while any bot is working.
-#[derive(Default)]
-pub struct KeepAwake(Option<Child>);
-
-/// `CODYNC_KEEP_AWAKE=0` (or `off`, `false`, `no`, in any case) means the host holds no sleep inhibitor at all;
-/// anything else, or nothing set, keeps the default. Read once, so a change needs a host restart.
-fn keep_awake_off() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        let off = keep_awake_value_off(std::env::var("CODYNC_KEEP_AWAKE").ok().as_deref());
-        if off {
-            tracing::info!("CODYNC_KEEP_AWAKE is off: the host leaves sleep to the machine while a bot works");
-        }
-        off
-    })
-}
-
-fn keep_awake_value_off(value: Option<&str>) -> bool {
-    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-impl KeepAwake {
-    pub fn set(&mut self, on: bool) {
-        let on = on && !keep_awake_off();
-        match (on, self.0.is_some()) {
-            (true, false) => {
-                let pid = std::process::id().to_string();
-                let child = if cfg!(target_os = "macos") {
-                    Command::new("caffeinate").args(["-i", "-w", &pid]).stdout(Stdio::null()).spawn()
-                } else if cfg!(windows) {
-                    // The request lasts as long as the PowerShell holding it.
-                    let script = format!(
-                        "$k = Add-Type -Name P -Namespace W -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f);'; $null = $k::SetThreadExecutionState(0x80000001); Wait-Process -Id {pid}"
-                    );
-                    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                    Command::new("powershell")
-                        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &B64.encode(utf16)])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                } else {
-                    // `--mode=delay` rather than `block`: sleep is postponed by the inhibitor delay, not refused,
-                    // so a long turn never wedges the machine shut. systemd allows delay only for `sleep` (an `idle`
-                    // delay is refused outright and would hold nothing at all). A host that should not delay sleep
-                    // either sets `CODYNC_KEEP_AWAKE=0` ([`keep_awake_off`]).
-                    Command::new("systemd-inhibit")
-                        .args([
-                            "--what=sleep",
-                            "--who=Codync",
-                            "--why=A bot is working or a routine is scheduled",
-                            "--mode=delay",
-                            "sleep",
-                            "infinity",
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                };
-                self.0 = child
-                    .map_err(|error| tracing::warn!(error = format!("{error:#}"), "can't keep the machine awake"))
-                    .ok();
-            }
-            (false, true) => {
-                if let Some(mut c) = self.0.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 pub fn host_name() -> String {
@@ -443,16 +371,6 @@ mod tests {
         while let Err(e) = ensure_port_free(port) {
             assert!(Instant::now() < deadline, "{e:#}");
             std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    #[test]
-    fn keep_awake_is_off_only_for_the_documented_words() {
-        for off in ["0", "off", "OFF", "False", " no "] {
-            assert!(keep_awake_value_off(Some(off)), "{off}");
-        }
-        for on in [None, Some("1"), Some("on"), Some("yes"), Some("")] {
-            assert!(!keep_awake_value_off(on), "{on:?}");
         }
     }
 
